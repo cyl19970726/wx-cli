@@ -54,6 +54,16 @@ fn unavailable() -> Box<dyn Error> {
     invalid("original receipt unavailable")
 }
 
+/// Dispatch results that end a send whose indeterminate attempt was proven
+/// never submitted: owner review through abandon-unsent, the TEXT send-button
+/// guard, or the IMAGE copy guard (never a text reply). Each is set only from
+/// unknown/indeterminate, and a done dispatch is never queued again.
+pub(super) const NOT_SUBMITTED: [&str; 3] = [
+    "abandoned_pre_submit",
+    "text_button_guard_rejected",
+    "image_prepare_rejected",
+];
+
 /// A managed store's rollback journal exists: a write is in progress. This
 /// refusal is temporary; a caller that can wait leaves its work queued.
 #[derive(Debug)]
@@ -174,18 +184,20 @@ impl Query {
         let mut outbox = reader(state, "outgoing.sqlite3")?;
         let journal = outbox.transaction()?;
         let (status, attempt) = self.result(&journal, &b, publisher)?;
-        self.check_dispatch(&grant, &b, &status)?;
+        let status = self.check_dispatch(&grant, &b, &status)?;
         Ok(json!({"status":status, "attempt_number":attempt}))
     }
 
     // Cancellation can retire a dispatch while leaving the original managed
     // intent untouched. Read both under the grant snapshot, without reconciling.
+    // Returns the status to report: an indeterminate attempt that the
+    // dispatcher proved never submitted reads as failed.
     pub(super) fn check_dispatch(
         &self,
         grant: &Connection,
         b: &Binding,
         status: &str,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let row: Option<(bool, String, Option<String>)> = grant.query_row(
             "SELECT operation='send' AND channel_id=?3 AND epoch=?4
                     AND EXISTS(SELECT 1 FROM surface WHERE singleton=1 AND active_dispatch IS NOT d.id),
@@ -195,9 +207,20 @@ impl Query {
         ).optional()?;
         let Some((matched, state, result)) = row else {
             // An unattempted intent alone is no proof of dispatch.
-            return require(status == "managed_queued");
+            require(status == "managed_queued")?;
+            return Ok(status.to_owned());
         };
         require(matched)?;
+        if state == "done"
+            && result
+                .as_deref()
+                .is_some_and(|r| NOT_SUBMITTED.contains(&r))
+        {
+            // The outbox keeps the original indeterminate attempt; a later
+            // positive observation would contradict the proof and is refused.
+            require(status == "indeterminate")?;
+            return Ok("failed".to_owned());
+        }
         require(matches!(
             (state.as_str(), result.as_deref(), status),
             (
@@ -220,7 +243,8 @@ impl Query {
                 // A definitely failed first attempt. Completion blocks the
                 // dispatch for owner review; it is never retried.
                 | ("blocked", Some("failed_requires_review"), "failed")
-        ))
+        ))?;
+        Ok(status.to_owned())
     }
 
     pub(super) fn result(
@@ -600,6 +624,55 @@ mod tests {
                 assert_eq!(read.unwrap(), json!({"status":"failed","attempt_number":1}));
             }
         }
+    }
+
+    #[test]
+    fn a_send_proven_never_submitted_reads_as_failed() {
+        let (_temp, root, q, b) = setup();
+        let db = Connection::open(b.state.join("outgoing.sqlite3")).unwrap();
+        let dispatch = Connection::open(root.join(DB_NAME)).unwrap();
+        coordinator::enqueue(&root, "conversation", REQUEST, 1, false).unwrap();
+        db.execute_batch("BEGIN; UPDATE managed_control SET gate=1;
+            UPDATE outgoing_intent SET attempt_number=1,status='indeterminate',result_evidence='test evidence' WHERE request_id='example.note';
+            INSERT INTO outgoing_attempt(request_id,attempt_number,status,result_evidence,claimed_at,finished_at) VALUES('example.note',1,'indeterminate','test evidence',1,2);
+            UPDATE managed_control SET gate=0; COMMIT;").unwrap();
+        let mut cases = vec![
+            (
+                "status='unknown',result='indeterminate'".to_owned(),
+                Some("indeterminate"),
+            ),
+            ("status='done',result='ui_observed'".to_owned(), None),
+            (
+                "status='blocked',result='failed_requires_review'".to_owned(),
+                None,
+            ),
+        ];
+        for result in NOT_SUBMITTED {
+            cases.push((format!("status='done',result='{result}'"), Some("failed")));
+        }
+        for (change, expected) in cases {
+            dispatch
+                .execute(&format!("UPDATE dispatch SET {change}"), [])
+                .unwrap();
+            let read = q.read(&root, app());
+            match expected {
+                Some(status) => assert_eq!(
+                    read.unwrap(),
+                    json!({"status":status,"attempt_number":1}),
+                    "{change}"
+                ),
+                None => assert!(read.is_err(), "{change}"),
+            }
+        }
+        // A later positive observation contradicts the proof: no answer.
+        db.execute_batch(
+            "BEGIN; UPDATE managed_control SET gate=1;
+            UPDATE outgoing_intent SET status='ui_observed' WHERE request_id='example.note';
+            UPDATE outgoing_attempt SET status='ui_observed' WHERE request_id='example.note';
+            UPDATE managed_control SET gate=0; COMMIT;",
+        )
+        .unwrap();
+        assert!(q.read(&root, app()).is_err());
     }
 
     #[test]

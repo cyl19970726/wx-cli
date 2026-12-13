@@ -35,7 +35,83 @@ fn read<T: serde::de::DeserializeOwned>() -> Result<T> {
     serde_json::from_slice(&bytes).map_err(|_| deny())
 }
 
+fn columns(db: &Connection, table: &str) -> Result<Vec<String>> {
+    Ok(db
+        .prepare(&format!("PRAGMA table_info({table})"))?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+const SHAPE: [(&str, &str); 2] = [
+    ("publisher_reply_claim", "id"),
+    ("publisher_reply_creation", "claim_id"),
+];
+
+/// No release had these tables. An unreleased build may have left an earlier
+/// one-claim-per-delivery shape; it is never reinterpreted or migrated.
+fn earlier_shape(db: &Connection) -> Result<bool> {
+    for (table, column) in SHAPE {
+        let names = columns(db, table)?;
+        if !names.is_empty() && !names.iter().any(|name| name == column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Both tables exist in this build's shape.
+fn current(db: &Connection) -> Result<bool> {
+    for (table, column) in SHAPE {
+        if !columns(db, table)?.iter().any(|name| name == column) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn review() -> Box<dyn Error> {
+    invalid("publisher reply tables from an unreleased build require review")
+}
+
+/// Every publisher reply operation refuses an earlier shape for review.
+/// Nothing else on the host stops.
+fn require_current(db: &Connection) -> Result<()> {
+    if current(db)? {
+        Ok(())
+    } else {
+        Err(review())
+    }
+}
+
+/// For the shared legacy paths: true when the publisher checks do not apply
+/// because the tables have an earlier shape that holds nothing for this
+/// delivery. A delivery that shape recorded stops for review.
+fn untouched(db: &Connection, id: i64) -> Result<bool> {
+    if current(db)? {
+        return Ok(false);
+    }
+    for (table, _) in SHAPE {
+        if columns(db, table)?.is_empty() {
+            continue;
+        }
+        let used: bool = db.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE delivery_id=?1)"),
+            [id],
+            |r| r.get(0),
+        )?;
+        if used {
+            return Err(review());
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn ensure_schema(db: &Connection) -> Result<()> {
+    // Leave an earlier shape as it is. Only publisher reply operations refuse
+    // it, so other conversations keep working until an operator reviews it.
+    if earlier_shape(db)? {
+        return Ok(());
+    }
     db.execute_batch(
         "
     CREATE TABLE IF NOT EXISTS publisher_reply_claim (
@@ -68,22 +144,6 @@ pub(super) fn ensure_schema(db: &Connection) -> Result<()> {
     CREATE TRIGGER IF NOT EXISTS reply_creation_no_delete BEFORE DELETE ON publisher_reply_creation
       BEGIN SELECT RAISE(ABORT,'retained publisher creation'); END;",
     )?;
-    // No release had these tables. Never reinterpret a one-claim-per-delivery
-    // journal from an unreleased build; stop for review instead.
-    for (table, column) in [
-        ("publisher_reply_claim", "id"),
-        ("publisher_reply_creation", "claim_id"),
-    ] {
-        let names = db
-            .prepare(&format!("PRAGMA table_info({table})"))?
-            .query_map([], |r| r.get::<_, String>(1))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if !names.iter().any(|name| name == column) {
-            return Err(invalid(
-                "publisher reply tables from an unreleased build require review",
-            ));
-        }
-    }
     Ok(())
 }
 
@@ -140,15 +200,22 @@ fn creation_claim(db: &Connection, id: i64) -> Result<Option<i64>> {
         .optional()?)
 }
 
-/// The created reply's dispatch stopped with no desktop effect: blocked before
-/// any attempt, or after a definitely failed first attempt. Only owner review
-/// can return a zero-attempt dispatch to the queue, and it is then still sent
-/// only while the creating generation's recorded turn is live. Every caller
-/// writes in the same transaction what ends that turn or lease for good.
-fn creation_blocked(db: &Connection, id: i64) -> Result<bool> {
+/// The created reply's dispatch stopped for good with no desktop effect:
+/// blocked before any attempt or after a definitely failed first attempt, or
+/// done with a result that proves its indeterminate attempt never submitted
+/// (receipt::NOT_SUBMITTED). Only owner review can return a zero-attempt
+/// blocked dispatch to the queue, and it is then still sent only while the
+/// creating generation's recorded turn is live; a done dispatch never returns.
+/// Every caller writes in the same transaction what ends that turn or lease
+/// for good.
+fn creation_stopped(db: &Connection, id: i64) -> Result<bool> {
+    let proven = receipt::NOT_SUBMITTED.map(|r| format!("'{r}'")).join(",");
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM publisher_reply_creation p JOIN dispatch d ON d.id=p.dispatch_id
-          WHERE p.delivery_id=?1 AND d.status='blocked')",
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM publisher_reply_creation p JOIN dispatch d ON d.id=p.dispatch_id
+              WHERE p.delivery_id=?1 AND (d.status='blocked'
+                OR (d.status='done' AND d.result IN ({proven}))))"
+        ),
         [id],
         |r| r.get(0),
     )?)
@@ -158,12 +225,15 @@ fn creation_blocked(db: &Connection, id: i64) -> Result<bool> {
 /// reach the desktop. A delivery with a live creation never returns to the
 /// claimable set; this is defence in depth.
 fn settled(db: &Connection, id: i64) -> Result<bool> {
-    Ok(!has_creation(db, id)? || creation_blocked(db, id)?)
+    Ok(!has_creation(db, id)? || creation_stopped(db, id)?)
 }
 
 /// A legacy caller may take a new lease once a publisher's generation ended,
 /// but never re-read a publisher's live lease.
 pub(super) fn legacy_claim(db: &Connection, id: i64, issued: bool, token: &str) -> Result<()> {
+    if untouched(db, id)? {
+        return Ok(());
+    }
     let allowed = if issued {
         settled(db, id)?
     } else {
@@ -176,13 +246,16 @@ pub(super) fn legacy_claim(db: &Connection, id: i64, issued: bool, token: &str) 
 
 /// Any decision other than linking a creation. A created reply is completed
 /// only by linking it, and set aside only after its dispatch stopped for good;
-/// the decision then ends its generation. Without a creation, a publisher's
-/// own lease cannot record a legacy reply.
-pub(super) fn check_decision(db: &Connection, id: i64, token: &str, reply: bool) -> Result<()> {
+/// the decision then ends its generation. Without a creation, a delivery that
+/// any publisher generation ever held cannot record a legacy reply.
+pub(super) fn check_decision(db: &Connection, id: i64, reply: bool) -> Result<()> {
+    if untouched(db, id)? {
+        return Ok(());
+    }
     let allowed = if has_creation(db, id)? {
-        !reply && creation_blocked(db, id)?
+        !reply && creation_stopped(db, id)?
     } else {
-        !(reply && lease_claim(db, id, token)?.is_some())
+        !(reply && has_claim(db, id)?)
     };
     allowed
         .then_some(())
@@ -208,10 +281,10 @@ impl Transport {
 // This is private host metadata. The gateway verifies and removes it before
 // returning inbox_show. Only the generation holding the current turn or lease
 // is shown; a pending or legacy-held delivery shows none. Pre-upgrade journals
-// may not have these tables yet.
+// may not have these tables yet, and an earlier unreleased shape shows none;
+// every publisher operation refuses it.
 pub(super) fn show_pin(db: &Connection, id: i64, shown: &mut Value) -> Result<()> {
-    let migrated: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='publisher_reply_claim')", [], |r| r.get(0))?;
-    if !migrated {
+    if !current(db)? {
         return Ok(());
     }
     if let Some(claim) = turn_claim(db, id)? {
@@ -231,12 +304,16 @@ pub(super) fn check_transport(
 ) -> Result<()> {
     let Some((publisher, thread)) = identity else {
         // A legacy caller never drives a publisher's lease or turn.
+        if untouched(db, id)? {
+            return Ok(());
+        }
         return check(lease_claim(db, id, token)?.is_none());
     };
+    require_current(db)?;
     // Only this lease's own generation, original publisher and thread. As on
     // the legacy path, a turn may be recorded or finished after its claim epoch
-    // changed; reserving, creating, dispatching and linking still require the
-    // current binding.
+    // changed; reserving, creating and dispatching still require the current
+    // binding.
     db.query_row(
         "SELECT 1 FROM publisher_reply_claim c JOIN delivery d ON c.delivery_id=d.id
           WHERE d.id=?1 AND c.publisher=?2 AND c.thread_id=?3 AND c.token_hash=?4
@@ -344,6 +421,7 @@ pub(super) fn check_dispatch(db: &Connection, b: &Binding, cid: &str, request: &
     let Some(id) = pinned_delivery(db, cid, request)? else {
         return Ok(());
     };
+    require_current(db)?;
     let scope = stored_scope(db, id)?;
     let claim = creation_claim(db, id)?.ok_or_else(deny)?;
     check(scope.conversation_id == cid && scope.request_id == request)?;
@@ -351,7 +429,7 @@ pub(super) fn check_dispatch(db: &Connection, b: &Binding, cid: &str, request: &
         .parent()
         .ok_or_else(deny)?;
     scope.paths(root)?;
-    let _channel = scope.verify(db, b, claim, None)?;
+    let _channel = scope.verify(db, b, claim, None, true)?;
     let out = receipt::reader(&b.state, "outgoing.sqlite3")?;
     out.execute_batch("BEGIN")?;
     let result = scope.proof(db, b, &out, true)?;
@@ -360,13 +438,16 @@ pub(super) fn check_dispatch(db: &Connection, b: &Binding, cid: &str, request: &
 
 // A created intent is not a terminal decision. The creating turn completes
 // only after the original publisher linked a matching positive first attempt;
-// that link verified the outbox under the then-current binding, and only it can
-// record this reply decision. Finishing is bookkeeping and, as on the legacy
-// path, may follow an epoch change. The creating turn may end failed or
-// interrupted only once the dispatch stopped for good, which that end then makes
-// final. A creation from an earlier claim generation can no longer be sent and
-// does not bind this turn.
+// that link verified the outbox under the delivery's own owner and epoch, and
+// only it can record this reply decision. Linking and finishing are
+// bookkeeping and, as on the legacy path, may follow an epoch change. The
+// creating turn may end failed or interrupted only once the dispatch stopped
+// for good, which that end then makes final. A creation from an earlier claim
+// generation can no longer be sent and does not bind this turn.
 pub(super) fn finish_proof(db: &Connection, id: i64, token: &str, end: TurnEnd) -> Result<()> {
+    if untouched(db, id)? {
+        return Ok(());
+    }
     let Some(claim) = creation_claim(db, id)? else {
         return Ok(());
     };
@@ -374,7 +455,7 @@ pub(super) fn finish_proof(db: &Connection, id: i64, token: &str, end: TurnEnd) 
         return Ok(());
     }
     if !matches!(end, TurnEnd::Completed) {
-        return check(creation_blocked(db, id)?);
+        return check(creation_stopped(db, id)?);
     }
     db.query_row(
         "SELECT 1 FROM delivery d JOIN publisher_reply_creation p ON p.delivery_id=d.id
@@ -399,6 +480,7 @@ pub(super) fn pin_claim(
     thread: &str,
     token: &str,
 ) -> Result<()> {
+    require_current(db)?;
     outgoing::check_publisher(publisher)?;
     check_id(thread)?;
     check(b.reply_policy == "authorized" && b.session_ref.is_some())?;
@@ -505,38 +587,60 @@ impl Scope {
         )
     }
 
+    /// The current binding's channel and Session with this scope's owner and
+    /// epoch, for verify(live=false), which proves them against the delivery
+    /// and its claim generation.
+    pub(super) fn held(&self, b: &Binding) -> Binding {
+        Binding {
+            owner: self.owner.clone(),
+            epoch: self.expected_epoch,
+            ..b.clone()
+        }
+    }
+
     // Return the channel snapshot so the identity lock survives through commit.
+    // `live` is for what can reach the desktop (creating, dispatching): the
+    // current binding must still grant this scope. Reading the result and
+    // linking are bookkeeping for a send made under the delivery's own owner
+    // and epoch, which a takeover, handback or configure leaves on a recorded
+    // turn; they need the same channel and the creating generation's own
+    // delivery, and `b` then carries that owner and epoch (see held).
     fn verify(
         &self,
         db: &Connection,
         b: &Binding,
         claim: i64,
         token: Option<&str>,
+        live: bool,
     ) -> Result<Connection> {
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         check(
             version == 1
                 && b.state.as_os_str() == self.channel_state_dir.as_os_str()
                 && b.owner == self.owner
-                && b.epoch == self.expected_epoch
-                && b.control == "active"
-                && b.reply_policy == "authorized"
-                && b.session_ref.as_ref() == Some(&self.session_ref),
+                && b.epoch == self.expected_epoch,
         )?;
-        if shared_session_scope::has_history(db, &self.session_ref)? {
-            check(shared_session_scope::allowed(
-                db,
-                &self.session_ref,
-                &self.conversation_id,
-                &b.owner,
-                b.epoch,
-            )?)?;
-        } else {
-            db.query_row(
-                "SELECT 1 FROM session_scope WHERE session_ref=?1 AND conversation_id=?2",
-                params![self.session_ref, self.conversation_id],
-                |_| Ok(()),
+        if live {
+            check(
+                b.control == "active"
+                    && b.reply_policy == "authorized"
+                    && b.session_ref.as_ref() == Some(&self.session_ref),
             )?;
+            if shared_session_scope::has_history(db, &self.session_ref)? {
+                check(shared_session_scope::allowed(
+                    db,
+                    &self.session_ref,
+                    &self.conversation_id,
+                    &b.owner,
+                    b.epoch,
+                )?)?;
+            } else {
+                db.query_row(
+                    "SELECT 1 FROM session_scope WHERE session_ref=?1 AND conversation_id=?2",
+                    params![self.session_ref, self.conversation_id],
+                    |_| Ok(()),
+                )?;
+            }
         }
         let (pinned, transport): (String, String) = db.query_row(
             "SELECT c.token_hash,d.transport_token FROM delivery d
@@ -549,7 +653,9 @@ impl Scope {
              AND ((d.status='claimed' AND d.turn_state='recorded' AND d.decision_request_id IS NULL
                    AND d.token=d.transport_token AND (?9 IS NULL OR d.token=?9))
                OR (?9 IS NULL AND d.status='replied' AND d.decision_request_id=?10
-                   AND d.turn_state IN ('recorded','completed') AND d.token IS NULL))",
+                   AND d.turn_state IN ('recorded','completed') AND d.token IS NULL)
+               OR (?12 AND ?9 IS NULL AND d.decision_request_id IS NULL
+                   AND d.turn_state IN ('failed','interrupted')))",
             params![
                 self.delivery_id,
                 self.conversation_id,
@@ -561,7 +667,8 @@ impl Scope {
                 self.publisher,
                 token,
                 self.request_id,
-                claim
+                claim,
+                !live
             ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -609,10 +716,10 @@ impl Scope {
             request_id: self.request_id.clone(),
             channel_state_dir: b.state.clone(),
         };
-        let (status, attempt) = query.result(out, b, Some(&self.publisher))?;
+        let (mut status, attempt) = query.result(out, b, Some(&self.publisher))?;
         check(attempt <= 1)?;
         if !dispatching {
-            query.check_dispatch(db, b, &status)?;
+            status = query.check_dispatch(db, b, &status)?;
         }
         Ok(self.view(&digest, &status, attempt))
     }
@@ -625,8 +732,9 @@ impl Scope {
         token: Option<&str>,
     ) -> Result<(Connection, Connection)> {
         self.paths(root)?;
+        require_current(db)?;
         let claim = creation_claim(db, self.delivery_id)?.ok_or_else(deny)?;
-        let channel = self.verify(db, b, claim, token)?;
+        let channel = self.verify(db, b, claim, token, false)?;
         let out = receipt::reader(&b.state, "outgoing.sqlite3")?;
         out.execute_batch("BEGIN")?;
         let result = self.proof(db, b, &out, false)?;
@@ -646,13 +754,15 @@ pub(super) fn result(root: &Path) -> Result<Value> {
     scope.paths(root)?;
     let db = receipt::reader(root, DB_NAME)?;
     db.execute_batch("BEGIN")?;
-    let b = binding(&db, &scope.conversation_id)?;
+    require_current(&db)?;
+    // A read, also after the creating turn ended or the binding moved on.
+    let b = scope.held(&binding(&db, &scope.conversation_id)?);
     // The creating generation, or else the one holding the recorded turn.
     let claim = match creation_claim(&db, scope.delivery_id)? {
         Some(claim) => claim,
         None => turn_claim(&db, scope.delivery_id)?.ok_or_else(deny)?,
     };
-    let _channel = scope.verify(&db, &b, claim, None)?;
+    let _channel = scope.verify(&db, &b, claim, None, false)?;
     let out = receipt::reader(&b.state, "outgoing.sqlite3")?;
     out.execute_batch("BEGIN")?;
     match prior_creation(&db, &scope, None)? {
@@ -704,9 +814,10 @@ pub(super) fn create(root: &Path) -> Result<Value> {
         let mode: String = tx.query_row(sql, [], |r| r.get(0))?;
         check(mode == "delete")?;
     }
+    require_current(&tx)?;
     let b = binding(&tx, &s.conversation_id)?;
     let claim = lease_claim(&tx, s.delivery_id, &token)?.ok_or_else(deny)?;
-    let _channel = s.verify(&tx, &b, claim, Some(&token))?;
+    let _channel = s.verify(&tx, &b, claim, Some(&token), true)?;
     // One creation per delivery. Repeating the exact frozen creation is
     // refused as already_created; any other creation is a conflict. Neither
     // writes, and the caller reads reply_result with its original identifiers.

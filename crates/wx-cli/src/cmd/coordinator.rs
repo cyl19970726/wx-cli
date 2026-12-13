@@ -663,7 +663,7 @@ fn open(root: &Path, create: bool) -> Result<Connection, Box<dyn Error>> {
     }
     Ok(db)
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Binding {
     state: PathBuf,
     channel_id: String,
@@ -1081,58 +1081,73 @@ fn dispatch_claim(root: &Path, worker: &str, lease: i64) -> Result<Value, Box<dy
         return Ok(json!({"status":"busy","dispatch_id":id}));
     }
     block_unsent_batch_descendants(&tx)?;
-    let candidate:Option<(i64,String,String,String,i64)>=tx.query_row(
-        "SELECT d.id,d.conversation_id,d.request_id,d.operation,d.epoch FROM dispatch d JOIN binding b ON b.conversation_id=d.conversation_id WHERE d.status='queued' AND b.control='active' AND b.epoch=d.epoch AND (d.operation='focus' OR b.reply_policy='authorized') AND NOT EXISTS (SELECT 1 FROM dispatch earlier WHERE earlier.conversation_id=d.conversation_id AND earlier.status IN ('queued','claimed','blocked','unknown') AND NOT (earlier.status='blocked' AND earlier.result='batch_predecessor_not_sent' AND earlier.batch_id IS NOT NULL AND (d.batch_id IS NULL OR earlier.batch_id<>d.batch_id)) AND NOT (earlier.status='blocked' AND earlier.epoch<>d.epoch AND (earlier.operation='focus' OR earlier.result IN ('owner_epoch_changed','control_epoch_changed','possible_manual_outgoing')) AND earlier.result IN ('focus_failed_requires_review','owner_epoch_changed','control_epoch_changed','possible_manual_outgoing')) AND ((d.batch_id IS NOT NULL AND earlier.batch_id=d.batch_id AND earlier.part_index<d.part_index) OR ((d.batch_id IS NULL OR earlier.batch_id IS NULL OR earlier.batch_id<>d.batch_id) AND earlier.id<d.id))) AND (d.batch_id IS NULL OR (SELECT COUNT(*) FROM dispatch p WHERE p.conversation_id=d.conversation_id AND p.batch_id=d.batch_id AND p.part_index<d.part_index AND p.status='done' AND p.operation='send' AND p.result IN ('ui_observed','recipient_confirmed'))=d.part_index) ORDER BY CASE WHEN d.created_at<=?1-300 THEN 0 ELSE 1 END, CASE WHEN d.created_at<=?1-300 THEN d.id ELSE d.priority END,d.id LIMIT 1",[now()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
-    let Some((id, conversation, request, operation, epoch)) = candidate else {
-        tx.commit()?;
-        return Ok(json!({"status":"empty"}));
-    };
-    let b = binding(&tx, &conversation)?;
-    verify_binding(&b)?;
-    let expired: bool = tx.query_row(
-        "SELECT expires_at IS NOT NULL AND expires_at<=?2 FROM dispatch WHERE id=?1",
-        params![id, now()],
-        |r| r.get(0),
-    )?;
-    if expired {
-        tx.execute("UPDATE dispatch SET status='blocked',result='expired_requires_owner_review',updated_at=?2 WHERE id=?1",params![id,now()])?;
-        tx.commit()?;
-        return Ok(
-            json!({"status":"blocked","dispatch_id":id,"reason":"expired_requires_owner_review"}),
-        );
-    }
-    let pinned = if operation == "send" {
-        observed::check_dispatch(&tx, &b, &conversation, &request)
-    } else {
-        Ok(())
-    };
-    if let Err(e) = &pinned {
-        // A channel or outbox write in progress is not a changed intent.
-        // Leave the send queued and let the worker try again later.
-        if e.is::<receipt::JournalBusy>() {
+    // Sends whose channel or outbox journal is mid-write stay queued; later
+    // sends of the same conversation still wait behind them.
+    let mut busy: Vec<i64> = Vec::new();
+    loop {
+        let skip = busy
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let candidate:Option<(i64,String,String,String,i64)>=tx.query_row(
+        &format!("SELECT d.id,d.conversation_id,d.request_id,d.operation,d.epoch FROM dispatch d JOIN binding b ON b.conversation_id=d.conversation_id WHERE d.id NOT IN ({skip}) AND d.status='queued' AND b.control='active' AND b.epoch=d.epoch AND (d.operation='focus' OR b.reply_policy='authorized') AND NOT EXISTS (SELECT 1 FROM dispatch earlier WHERE earlier.conversation_id=d.conversation_id AND earlier.status IN ('queued','claimed','blocked','unknown') AND NOT (earlier.status='blocked' AND earlier.result='batch_predecessor_not_sent' AND earlier.batch_id IS NOT NULL AND (d.batch_id IS NULL OR earlier.batch_id<>d.batch_id)) AND NOT (earlier.status='blocked' AND earlier.epoch<>d.epoch AND (earlier.operation='focus' OR earlier.result IN ('owner_epoch_changed','control_epoch_changed','possible_manual_outgoing')) AND earlier.result IN ('focus_failed_requires_review','owner_epoch_changed','control_epoch_changed','possible_manual_outgoing')) AND ((d.batch_id IS NOT NULL AND earlier.batch_id=d.batch_id AND earlier.part_index<d.part_index) OR ((d.batch_id IS NULL OR earlier.batch_id IS NULL OR earlier.batch_id<>d.batch_id) AND earlier.id<d.id))) AND (d.batch_id IS NULL OR (SELECT COUNT(*) FROM dispatch p WHERE p.conversation_id=d.conversation_id AND p.batch_id=d.batch_id AND p.part_index<d.part_index AND p.status='done' AND p.operation='send' AND p.result IN ('ui_observed','recipient_confirmed'))=d.part_index) ORDER BY CASE WHEN d.created_at<=?1-300 THEN 0 ELSE 1 END, CASE WHEN d.created_at<=?1-300 THEN d.id ELSE d.priority END,d.id LIMIT 1"),[now()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+        let Some((id, conversation, request, operation, epoch)) = candidate else {
+            tx.commit()?;
+            return Ok(match busy.first() {
+                Some(id) => {
+                    json!({"status":"busy","dispatch_id":id,"reason":"journal_write_in_progress"})
+                }
+                None => json!({"status":"empty"}),
+            });
+        };
+        let b = binding(&tx, &conversation)?;
+        verify_binding(&b)?;
+        let expired: bool = tx.query_row(
+            "SELECT expires_at IS NOT NULL AND expires_at<=?2 FROM dispatch WHERE id=?1",
+            params![id, now()],
+            |r| r.get(0),
+        )?;
+        if expired {
+            tx.execute("UPDATE dispatch SET status='blocked',result='expired_requires_owner_review',updated_at=?2 WHERE id=?1",params![id,now()])?;
             tx.commit()?;
             return Ok(
-                json!({"status":"busy","dispatch_id":id,"reason":"journal_write_in_progress"}),
+                json!({"status":"blocked","dispatch_id":id,"reason":"expired_requires_owner_review"}),
             );
         }
-    }
-    if operation == "send" && (!intent(&b, &request)?.ready_for(&b) || pinned.is_err()) {
-        tx.execute("UPDATE dispatch SET status='blocked',result='outbox_state_changed',updated_at=?2 WHERE id=?1",params![id,now()])?;
+        let pinned = if operation == "send" {
+            observed::check_dispatch(&tx, &b, &conversation, &request)
+        } else {
+            Ok(())
+        };
+        if let Err(e) = &pinned {
+            // A channel or outbox write in progress is not a changed intent.
+            // Leave the send queued for a later claim and try the next one.
+            if e.is::<receipt::JournalBusy>() {
+                busy.push(id);
+                continue;
+            }
+        }
+        if operation == "send" && (!intent(&b, &request)?.ready_for(&b) || pinned.is_err()) {
+            tx.execute("UPDATE dispatch SET status='blocked',result='outbox_state_changed',updated_at=?2 WHERE id=?1",params![id,now()])?;
+            tx.commit()?;
+            return Ok(
+                json!({"status":"blocked","dispatch_id":id,"reason":"outbox_state_changed"}),
+            );
+        }
+        let token = token()?;
+        tx.execute("UPDATE dispatch SET status='claimed',token=?2,worker=?3,lease_until=?4,updated_at=?5 WHERE id=?1",params![id,token,worker,now()+lease,now()])?;
+        tx.execute(
+            "UPDATE surface SET active_dispatch=?1,epoch=epoch+1 WHERE singleton=1",
+            [id],
+        )?;
         tx.commit()?;
-        return Ok(json!({"status":"blocked","dispatch_id":id,"reason":"outbox_state_changed"}));
-    }
-    let token = token()?;
-    tx.execute("UPDATE dispatch SET status='claimed',token=?2,worker=?3,lease_until=?4,updated_at=?5 WHERE id=?1",params![id,token,worker,now()+lease,now()])?;
-    tx.execute(
-        "UPDATE surface SET active_dispatch=?1,epoch=epoch+1 WHERE singleton=1",
-        [id],
-    )?;
-    tx.commit()?;
-    Ok(
-        json!({"status":"claimed","dispatch_id":id,"token":token,"conversation_id":conversation,
+        return Ok(
+            json!({"status":"claimed","dispatch_id":id,"token":token,"conversation_id":conversation,
         "request_id":request,"operation":operation,"channel_state_dir":b.state,"channel_id":b.channel_id,
         "session_id":b.session_id,"owner":b.owner,"epoch":epoch,"lease_until":now()+lease}),
-    )
+        );
+    }
 }
 
 /// Validate a claimed dispatch just before a managed outbox attempt is recorded.
@@ -3580,23 +3595,36 @@ fn inbox_complete_mode(
         return Err(invalid("delivery is not claimed"));
     };
     let b = binding(&tx, &conversation)?;
+    // Linking a created reply is bookkeeping for the send its own claim
+    // generation made under this delivery's owner and epoch. Like finishing its
+    // turn it may follow a takeover, handback or configure, which leave a
+    // recorded turn's owner and epoch as they were; verify_completion proves
+    // that send. Every other decision needs the current grant.
+    let current = b.owner == owner && b.epoch == epoch && b.control == "active";
     if saved != token
         || (until.unwrap_or(0) <= now() && turn_state.is_none())
-        || b.owner != owner
-        || b.epoch != epoch
-        || b.control != "active"
+        || (creation.is_none() && !current)
     {
         return Err(invalid("delivery claim expired or owner epoch changed"));
     }
+    let b = if creation.is_some() {
+        Binding {
+            owner: owner.clone(),
+            epoch,
+            ..b
+        }
+    } else {
+        b
+    };
     // A created reply cannot be consumed by the old queued-intent or plugin paths.
     let _proof = if let Some(scope) = creation {
         Some(scope.verify_completion(root, &tx, &b, Some(token))?)
     } else {
-        observed::check_decision(&tx, id, token, request.is_some())?;
+        observed::check_decision(&tx, id, request.is_some())?;
         None
     };
     if let Some(rid) = request {
-        if b.reply_policy != "authorized" {
+        if creation.is_none() && b.reply_policy != "authorized" {
             return Err(invalid("reply policy does not authorize reply"));
         }
         if let Some(publisher) = observed_publisher {

@@ -325,6 +325,27 @@ class PublisherReplyTests(unittest.TestCase):
         self.lease = lease
         return lease
 
+    def next_message(self):
+        with sqlite3.connect(self.state / "channel.sqlite3") as db:
+            db.execute("INSERT INTO channel_events(kind,server_id,message_json) VALUES('message_observed',901,?)",
+                       (json.dumps({"sort_seq": 101, "server_id": 901, "msg_type": 1, "sub_type": 0,
+                                    "sender": "synthetic_member", "talker": "synthetic_group@chatroom",
+                                    "create_time": 1700000001, "content": {"Text": "Synthetic next"}, "status": 0}),))
+        self.fixture.cli("coordinator", self.fixture.ui, "inbox", "reconcile", "--conversation-id", self.cid)
+
+    def set_dispatch(self, status, result):
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE dispatch SET status=?, result=? WHERE request_id=?", (status, result, self.full))
+
+    def indeterminate_first_attempt(self):
+        with sqlite3.connect(self.out) as db:
+            db.execute("UPDATE managed_control SET gate=1")
+            db.execute("UPDATE outgoing_intent SET status='indeterminate',attempt_number=1,result_evidence='synthetic'")
+            db.execute("INSERT INTO outgoing_attempt(request_id,attempt_number,status,result_evidence,claimed_at,finished_at)"
+                       " VALUES(?,1,'indeterminate','synthetic',1,2)", (self.full,))
+            db.execute("UPDATE managed_control SET gate=0")
+        self.set_dispatch("unknown", "indeterminate")
+
     def fail_first_attempt(self):
         with sqlite3.connect(self.out) as db:
             db.execute("UPDATE managed_control SET gate=1")
@@ -410,12 +431,7 @@ class PublisherReplyTests(unittest.TestCase):
 
     def test_failed_first_attempt_finishes_failed_and_is_set_aside(self):
         self.record()
-        with sqlite3.connect(self.state / "channel.sqlite3") as db:
-            db.execute("INSERT INTO channel_events(kind,server_id,message_json) VALUES('message_observed',901,?)",
-                       (json.dumps({"sort_seq": 101, "server_id": 901, "msg_type": 1, "sub_type": 0,
-                                    "sender": "synthetic_member", "talker": "synthetic_group@chatroom",
-                                    "create_time": 1700000001, "content": {"Text": "Synthetic next"}, "status": 0}),))
-        self.fixture.cli("coordinator", self.fixture.ui, "inbox", "reconcile", "--conversation-id", self.cid)
+        self.next_message()
         created = self.call("create_reply_once", **self.create)
         with self.assertRaises(GatewayUnknown):
             self.call("finish_turn", **self.lease, status="failed")
@@ -454,6 +470,197 @@ class PublisherReplyTests(unittest.TestCase):
         claim = self.fixture.cli("coordinator", self.fixture.ui, "dispatch", "claim", "--worker", "synthetic")
         self.assertEqual((claim["status"], claim.get("reason")), ("blocked", "outbox_state_changed"))
         self.assertEqual(self.counts(), (1, 1, 0, 1, 0))
+
+    def proven_unsent_is_set_aside(self, result):
+        self.record()
+        self.next_message()
+        created = self.call("create_reply_once", **self.create)
+        self.indeterminate_first_attempt()
+        # Unknown until the dispatcher proves otherwise: the turn cannot end
+        # and the item cannot be set aside.
+        self.assertEqual(self.call("reply_result", **self.query), dict(created, status="indeterminate", attempt_number=1))
+        for method, params in (("finish_turn", dict(self.lease, status="failed")),
+                               ("complete", dict(self.lease, decision="skip", reason="Synthetic unknown"))):
+            with self.assertRaises(GatewayUnknown):
+                self.call(method, **params)
+        self.set_dispatch("done", result)
+        failed = dict(created, status="failed", attempt_number=1)
+        self.assertEqual(self.call("reply_result", **self.query), failed)
+        for method, params in (("finish_turn", dict(self.lease, status="completed")),
+                               ("complete_observed_reply", self.complete)):
+            with self.assertRaises(GatewayUnknown):
+                self.call(method, **params)
+        self.assertEqual(self.call("finish_turn", **self.lease, status="failed")["turn_state"], "failed")
+        self.assertEqual(self.call("reply_result", **self.query), failed)
+        with self.assertRaises(GatewayClientError):
+            self.call("create_reply_once", **dict(self.create, creation_id="c" * 32))
+        self.assertEqual(self.call("inbox_claim")["status"], "empty")
+        done = self.call("complete", **self.lease, decision="skip", reason="Synthetic never submitted")
+        self.assertEqual((done["status"], done["request_id"]), ("skipped", None))
+        self.assertEqual(self.call("inbox_claim")["delivery_id"], self.delivery + 1)
+        self.assertEqual(self.counts(), (1, 1, 1, 1, 1))
+
+    def test_reviewed_abandoned_send_finishes_failed_and_is_set_aside(self):
+        self.proven_unsent_is_set_aside("abandoned_pre_submit")
+
+    def test_send_button_guard_rejection_finishes_failed_and_is_set_aside(self):
+        self.proven_unsent_is_set_aside("text_button_guard_rejected")
+
+    def test_reply_seen_before_takeover_and_handback_is_linked_by_its_claim(self):
+        self.record()
+        self.next_message()
+        created = self.call("create_reply_once", **self.create)
+        self.observe()
+        epoch = self.owner()["epoch"]
+        for action, expected in (("takeover", epoch), ("handback", epoch + 1)):
+            done = self.run_cli(action, "--conversation-id", self.cid, "--expected-epoch", expected)
+            self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.row(), ("claimed", "recorded", epoch))
+        # Under the new grant nothing new can be created for it, and the next
+        # item waits behind it until it is linked.
+        self.regrant(epoch + 2)
+        self.refused("delivery_out_of_scope", "create_reply_once", **dict(self.create, creation_id="c" * 32))
+        self.assertEqual(self.call("inbox_claim")["status"], "empty")
+        # The original claim, still under its old grant, reads and links it.
+        self.regrant(epoch)
+        self.refused("binding_changed", "create_reply_once", **dict(self.create, creation_id="c" * 32))
+        sent = dict(created, status="ui_observed", attempt_number=1)
+        self.assertEqual(self.call("reply_result", **self.query), sent)
+        self.refused("delivery_out_of_scope", "complete_observed_reply", **dict(self.complete, token="wrong"))
+        self.assertEqual(self.call("complete_observed_reply", **self.complete),
+                         {"delivery_id": self.delivery, "decision": "reply", "status": "replied", "request_id": self.full})
+        for end in ("failed", "interrupted"):
+            with self.assertRaises(GatewayUnknown):
+                self.call("finish_turn", **self.lease, status=end)
+        self.assertEqual(self.call("finish_turn", **self.lease, status="completed")["turn_state"], "completed")
+        self.assertEqual(self.row(), ("replied", "completed", epoch))
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("SELECT owner,epoch,decision FROM delivery_decision_history").fetchall(),
+                             [(self.owner()["owner"], epoch, "reply")])
+        self.regrant(epoch + 2)
+        self.assertEqual(self.call("reply_result", **self.query), sent)
+        claim = self.call("inbox_claim")
+        self.assertEqual((claim["delivery_id"], claim["epoch"]), (self.delivery + 1, epoch + 2))
+        self.assertEqual(self.counts(), (1, 1, 1, 1, 1))
+
+    def test_reply_seen_before_configure_is_linked_by_its_claim(self):
+        self.record()
+        self.next_message()
+        created = self.call("create_reply_once", **self.create)
+        self.observe()
+        owner = self.owner()
+        done = self.run_cli("configure", "--conversation-id", self.cid, "--expected-epoch", owner["epoch"],
+                            "--owner", owner["owner"], "--input", owner["input"], "--reply-policy", "authorized")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.row(), ("claimed", "recorded", owner["epoch"]))
+        # Configure cleared the bound Session. The new grant links the reply
+        # its claim made under the old epoch without it.
+        self.regrant(owner["epoch"] + 1)
+        sent = dict(created, status="ui_observed", attempt_number=1)
+        self.assertEqual(self.call("reply_result", **self.query), sent)
+        self.assertEqual(self.call("complete_observed_reply", **self.complete)["status"], "replied")
+        self.assertEqual(self.call("finish_turn", **self.lease, status="completed")["turn_state"], "completed")
+        self.assertEqual(self.row(), ("replied", "completed", owner["epoch"]))
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE binding SET session_ref=? WHERE conversation_id=?", (self.pin["session_ref"], self.cid))
+        claim = self.call("inbox_claim")
+        self.assertEqual((claim["delivery_id"], claim["epoch"]), (self.delivery + 1, owner["epoch"] + 1))
+        self.assertEqual(self.counts(), (1, 1, 1, 1, 1))
+
+    def test_reply_tables_from_an_unreleased_build_stop_only_publisher_replies(self):
+        # The earlier one-claim-per-delivery shape. Upgrade check:
+        # SELECT sql FROM sqlite_master WHERE name LIKE 'publisher_reply_%'
+        tables = ("publisher_reply_claim", "publisher_reply_creation")
+        with sqlite3.connect(self.db) as db:
+            for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type IN ('trigger','index') "
+                                      "AND tbl_name IN (?,?) AND sql IS NOT NULL", tables).fetchall():
+                db.execute(f"DROP {'TRIGGER' if name.startswith('reply_') else 'INDEX'} {name}")
+            for table in tables:
+                db.execute(f"DROP TABLE {table}")
+            db.execute("CREATE TABLE publisher_reply_claim (delivery_id INTEGER PRIMARY KEY, conversation_id TEXT NOT NULL,"
+                       " owner TEXT NOT NULL, epoch INTEGER NOT NULL, session_ref TEXT NOT NULL, thread_id TEXT NOT NULL,"
+                       " publisher TEXT NOT NULL, token_hash TEXT NOT NULL, cursor_start INTEGER NOT NULL,"
+                       " cursor_end INTEGER NOT NULL)")
+            db.execute("CREATE TABLE publisher_reply_creation (delivery_id INTEGER PRIMARY KEY, creation_id TEXT UNIQUE NOT NULL,"
+                       " request_id TEXT UNIQUE NOT NULL, turn_id TEXT NOT NULL, text_sha256 TEXT NOT NULL,"
+                       " dispatch_id INTEGER UNIQUE NOT NULL, channel_id TEXT NOT NULL, session_id TEXT NOT NULL)")
+        def schema():
+            with sqlite3.connect(self.db) as db:
+                return db.execute("SELECT type,name,sql FROM sqlite_master WHERE tbl_name IN (?,?) ORDER BY name",
+                                  tables).fetchall()
+        before = schema()
+        self.next_message()
+        # Publisher replies stop for review and write nothing.
+        with self.assertRaises(GatewayUnknown):
+            self.call("inbox_claim")
+        self.assertEqual(self.row_of(1), ("pending", None, 1))
+        # Legacy work in this conversation keeps going.
+        self.grant["permissions"].remove("observed_reply")
+        self.save()
+        claim = self.call("inbox_claim")
+        self.assertEqual(claim["delivery_id"], 1)
+        lease = {"delivery_id": 1, "token": claim["token"]}
+        self.call("reserve_turn", **lease)
+        self.call("record_turn", **lease, turn_id="native-turn")
+        self.assertEqual(self.call("complete", **lease, decision="skip", reason="Synthetic legacy")["status"], "skipped")
+        self.assertEqual(self.call("finish_turn", **lease, status="completed")["turn_state"], "completed")
+        # Another conversation's send is claimed.
+        other = self.fixture.cids["app_b"]
+        self.clients["app_b"].request("send_text", {"conversation_id": other, "request_id": "notice-shape",
+                                                    "text": "synthetic"})
+        self.fixture.cli("coordinator", self.fixture.ui, "dispatch", "resume")
+        sent = self.fixture.cli("coordinator", self.fixture.ui, "dispatch", "claim", "--worker", "synthetic")
+        self.assertEqual((sent["status"], sent["conversation_id"]), ("claimed", other))
+        # A delivery the earlier shape recorded is never reinterpreted.
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO publisher_reply_claim SELECT id,conversation_id,owner,epoch,'synthetic_session',"
+                       "'synthetic_thread','app_a','0',cursor_start,cursor_end FROM delivery WHERE id=2")
+        with self.assertRaises(GatewayUnknown):
+            self.call("inbox_claim")
+        self.assertEqual(self.row_of(2), ("pending", None, 1))
+        with sqlite3.connect(self.db) as db:
+            db.execute("DELETE FROM publisher_reply_claim")
+        self.assertEqual(schema(), before)
+
+    def test_busy_journal_does_not_hold_other_conversations(self):
+        self.record()
+        self.call("create_reply_once", **self.create)
+        other = self.fixture.cids["app_b"]
+        self.clients["app_b"].request("send_text", {"conversation_id": other, "request_id": "notice-next",
+                                                    "text": "synthetic"})
+        self.fixture.cli("coordinator", self.fixture.ui, "dispatch", "resume")
+        journal = Path(str(self.state / "channel.sqlite3") + "-journal")
+        journal.write_bytes(b"")
+        try:
+            claim = self.fixture.cli("coordinator", self.fixture.ui, "dispatch", "claim", "--worker", "synthetic")
+        finally:
+            journal.unlink()
+        self.assertEqual((claim["status"], claim["conversation_id"]), ("claimed", other))
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("SELECT status,result FROM dispatch WHERE request_id=?", (self.full,)).fetchone(),
+                             ("queued", None))
+
+    def test_legacy_reply_is_refused_once_a_publisher_held_the_delivery(self):
+        self.call("binding")
+        self.claim_only()
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE delivery SET lease_until=1 WHERE id=?", (self.delivery,))
+        owner = self.owner()
+        legacy = self.run_cli("inbox", "claim", "--conversation-id", self.cid, "--owner", owner["owner"],
+                              "--expected-epoch", owner["epoch"])
+        self.assertEqual(legacy.returncode, 0, legacy.stderr)
+        token = json.loads(legacy.stdout)["token"]
+        args = ("inbox", "complete", "--delivery-id", self.delivery, "--token", token)
+        refused = self.run_cli(*args, "--decision", "reply", "--request-id", "app_b.notice-legacy")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("original creation proof required", refused.stderr)
+        skipped = self.run_cli(*args, "--decision", "skip", "--reason", "Synthetic legacy")
+        self.assertEqual(skipped.returncode, 0, skipped.stderr)
+        self.assertEqual(self.row(), ("skipped", None, 1))
+
+    def row_of(self, delivery):
+        with sqlite3.connect(self.db) as db:
+            return db.execute("SELECT status,turn_state,epoch FROM delivery WHERE id=?", (delivery,)).fetchone()
 
     def test_journal_write_during_dispatch_claim_leaves_send_queued(self):
         self.record()

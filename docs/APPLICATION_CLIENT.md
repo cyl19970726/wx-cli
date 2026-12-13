@@ -127,7 +127,7 @@ wx-agent-gateway-client --config /ABS/private/app-client.json receipt --params-s
 | `attempt_recorded` 或 `indeterminate` | 已有尝试，结果未确定。停止重发，按原记录查明结果。 |
 | `ui_observed` | 本机已观察到出站。需要独立证据才能向业务方报告收件。 |
 | `recipient_confirmed` | 原记录已有收件确认。业务事项是否解决仍需另查。 |
-| `failed`，第 1 次 | 第一次尝试明确失败，派发已阻塞待宿主复核，不会自动重试。不要用同一 key 重发。 |
+| `failed` | 第一次尝试明确失败，派发已阻塞待宿主复核（第 1 次）；或结果不明的尝试已被证明从未提交，派发已结束（原次数）：维护者经 `dispatch abandon-unsent` 复核（`abandoned_pre_submit`），或文字发送按钮守卫拒绝（`text_button_guard_rejected`）。都不会自动重试。不要用同一 key 重发。 |
 
 派发已撤销、因其他原因被阻塞、仍由执行器持有，或与发件记录冲突时，回查会拒绝提供结论。查询本身不读取外部凭证文件。未命中、绑定过期、权限不符、历史记录不完整、图片或结果未知时，均不得据此重发。原有 `result` 保留原应用的历史查询语义，交还后仍可能读到自己发布的记录。它与此处的只读范围不同。不要自动切换接口或改用[本地原经办入口](MANAGED_CONVERSATIONS.md#本机原经办核对一笔文字请求)。
 
@@ -157,10 +157,11 @@ wx-agent dispatch --config /ABS/private/conversations.json run --seconds 3600
 - 调用 `binding`，检查返回的 `application_id`、`observed_reply: true`、`control: "active"`、`reply_policy: "authorized"`、owner、epoch、`owner_session_ref` 和 `thread_id` 与预期完全一致。旧网关没有能力标记时停止，不能降级发送。
 - 开启后，该应用不能调用通用 `send_text` 或 `complete(decision="reply")`。独立的 `receipt` 权限仍按上节使用，不提供新建或关联能力。原有非参与应用的通知和旧式 `complete_observed_reply` 保留原合同。
 - 升级前先停止旧写者，逐案清点旧领取、旧意图、活跃派发和未知回执。旧请求必须按原身份核实并处理。新协议不会推断历史任意业务 key 和某个 delivery 的关系。禁止旧版写者与本协议混用。
+- 宿主若运行过本功能的未发布版本，升级前先只读检查 `sqlite3 /ABS/private/ui/coordinator.sqlite3 "SELECT sql FROM sqlite_master WHERE name LIKE 'publisher_reply_%'"`。本版的 `publisher_reply_claim` 以 `id` 为主键，`publisher_reply_creation` 有 `claim_id` 列；没有输出表示尚未建表，首次可写打开时自动创建。若输出是更早的形状（两表都以 `delivery_id INTEGER PRIMARY KEY` 为键，没有上述列），新版不迁移也不改写它：其他会话和未参与应用照常领取、决定和发送；所有按原 delivery 回复的操作，以及旧表中已有记录的 delivery 上的任何领取、决定和收尾，都返回错误并交维护者逐案复核。
 
 ### 请求和恢复
 
-1. 按顺序调用 `inbox_claim`、`reserve_turn`、`record_turn`。每次签发新令牌的领取都记录一代不可变的领取记录：原应用、会话、线程、owner、epoch 和令牌摘要。新建只接受持有当前令牌、且已记录原 turn 的那一代；创建证明绑定这一代。领取过期、owner 用 `inbox resume` 放回、接管与交还、`configure` 或换代后结束 turn 使 delivery 回到可领取状态时，原应用再次领取即成为新的一代，未参与的调用方也可以领取；旧代令牌不能再新建、派发或关联。一个 delivery 一生只有一次创建，之后任何一代再创建都只得到 `already_created` 或 `creation_conflict`。
+1. 按顺序调用 `inbox_claim`、`reserve_turn`、`record_turn`。每次签发新令牌的领取都记录一代不可变的领取记录：原应用、会话、线程、owner、epoch 和令牌摘要。新建只接受持有当前令牌、且已记录原 turn 的那一代；创建证明绑定这一代。曾被任何一代领取过的 delivery，未参与的调用方不能再用 `complete(decision="reply")` 登记旧式回复，只能登记 `skip`、`defer` 或 `draft`。领取过期、owner 用 `inbox resume` 放回、接管与交还、`configure` 或换代后结束 turn 使 delivery 回到可领取状态时，原应用再次领取即成为新的一代，未参与的调用方也可以领取；旧代令牌不能再新建、派发或关联。一个 delivery 一生只有一次创建，之后任何一代再创建都只得到 `already_created` 或 `creation_conflict`。
 2. 在应用自己的持久业务记录中**先冻结**应用、群、owner、epoch、Session、线程、delivery、原 turn、回复决定、原键、`creation_id` 和 `text_sha256`，再发一次创建请求。每个决定只生成一次 `secrets.token_hex(16)`。摘要按发送文字精确 UTF-8 字节计算 `hashlib.sha256(text.encode("utf-8")).hexdigest()`，保留空格和内部换行。不得修剪、规范化或在进程重启时生成新标识。
 3. 三个 RPC 共用下列合成参数，实际调用使用各自的原值。请求中的本地键严格为 `reply-{conversation_id}-{delivery_id}`。传递应用前缀、路由、路径或其他多余字段都会被拒绝。
 
@@ -177,7 +178,7 @@ wx-agent dispatch --config /ABS/private/conversations.json run --seconds 3600
 | 方法 | 在共同参数上增加 | 有效结果 |
 | --- | --- | --- |
 | `create_reply_once` | 原领取 `token`、精确 `text` | 仅新建成功返回 `managed_queued` 和次数 0。此时没有发送尝试。 |
-| `reply_result` | 无 | 只读原创建记录。已关联或已结束的原 turn 仍可按原授权查证。 |
+| `reply_result` | 无 | 只读原创建记录。原 turn 已关联、已结束，或其后发生接管、交还或 `configure` 时仍可查证。 |
 | `complete_observed_reply` | 原领取 `token`、非空 `reason`，最长 512 字节 | 只关联原已观察到的第一次尝试。仅返回原 `delivery_id`、`decision: "reply"`、`status: "replied"` 和完整 `request_id`。 |
 
 前两项均只返回 `application_id`、`conversation_id`、带应用前缀的 `request_id`、`creation_id`、`text_sha256`、`status` 和 `attempt_number`。调用方逐项比对冻结记录。网关不会返回正文、路径或原始证据。`reply_result` 的状态只有 `managed_queued`（次数 0），或 `attempt_recorded`、`ui_observed`、`recipient_confirmed`、`failed`、`indeterminate`（次数 1）。
@@ -190,8 +191,8 @@ wx-agent dispatch --config /ABS/private/conversations.json run --seconds 3600
 | `creation_conflict` | `create_reply_once`、`reply_result` | 该 delivery 已有不同的创建，或其规范键已被旧入口或其他应用占用。停止并交宿主复核，不得换键或改 `creation_id`。 |
 | `not_found` | `reply_result` | 该 delivery 还没有任何创建，规范键也未被占用。创建是单一事务，所以此前未知的创建没有提交。可用完全相同的冻结参数再调用一次 `create_reply_once`；并发或重复调用只会得到 `already_created`。 |
 
-4. 创建后或进程重启时只用原参数查 `reply_result`。处于 `managed_queued/0` 或 `attempt_recorded/1` 时等待原记录变化。只有 `ui_observed/1` 或 `recipient_confirmed/1` 能关联。前者仅证明本机观察到出站。`failed/1` 表示第一次尝试明确失败，宿主已阻塞该派发，永不重试：用 `finish_turn(status="failed")` 释放 Session，再用 `complete` 登记 `skip`、`defer` 或 `draft`，不要再创建。派发在任何尝试之前被宿主阻塞时，`reply_result` 仍为 `result_unknown`，交宿主复核；复核后同样可以 `failed` 结束并登记非回复决定，此后该回复不会再发送。结果不明、活跃写入、权限变化或任一身份和摘要不符都要暂停复核。网络超时和 `result_unknown` 不允许换键；只有 `reply_result` 明确返回 `not_found` 后，才可按上表用原参数再创建。
-5. 先确认 `inbox_show` 已为 `replied`，关联完整原键，再从 `transport_status` 核对同一条 `recorded` turn 和原 `transport_token`，调用 `finish_turn(status="completed")`。完成关联时领取令牌清空，transport 令牌仍供收尾使用。若关联响应丢失，先读原决定，禁止再次盲写。若已是 `replied/completed`，核对已无活跃 transport 即可。创建后只有派发已经停止（第一次尝试明确失败，或尚未尝试即被阻塞）时才能以 `failed` 或 `interrupted` 结束，结束即让该回复永不发送；派发仍在排队、执行或结果未知时会被拒绝。与旧路径一致，owner 代次变化后原应用仍可找到并结束自己的这一 turn；未关联的领取随后回到当前 owner 和代次，可按第 1 步重新领取。
+4. 创建后或进程重启时只用原参数查 `reply_result`。处于 `managed_queued/0` 或 `attempt_recorded/1` 时等待原记录变化。只有 `ui_observed/1` 或 `recipient_confirmed/1` 能关联。前者仅证明本机观察到出站。`failed/1` 表示派发已停止且这条回复确定没有发出：第一次尝试明确失败、宿主已阻塞该派发；或结果不明的尝试经维护者 `dispatch abandon-unsent` 复核为未提交（`abandoned_pre_submit`），或被文字发送按钮守卫拒绝（`text_button_guard_rejected`），派发已结束。（`image_prepare_rejected` 同样证明未提交，但只出现在图片发送上。）这些都永不重试：用 `finish_turn(status="failed")` 释放 Session，再用 `complete` 登记 `skip`、`defer` 或 `draft`，不要再创建。派发在任何尝试之前被宿主阻塞时，`reply_result` 仍为 `result_unknown`，交宿主复核；复核后同样可以 `failed` 结束并登记非回复决定，此后该回复不会再发送。结果不明、活跃写入、权限变化或任一身份和摘要不符都要暂停复核。网络超时和 `result_unknown` 不允许换键；只有 `reply_result` 明确返回 `not_found` 后，才可按上表用原参数再创建。
+5. 先确认 `inbox_show` 已为 `replied`，关联完整原键，再从 `transport_status` 核对同一条 `recorded` turn 和原 `transport_token`，调用 `finish_turn(status="completed")`。完成关联时领取令牌清空，transport 令牌仍供收尾使用。若关联响应丢失，先读原决定，禁止再次盲写。若已是 `replied/completed`，核对已无活跃 transport 即可。创建后只有派发已经停止（第一次尝试明确失败、尚未尝试即被阻塞，或已证明未提交）时才能以 `failed` 或 `interrupted` 结束，结束即让该回复永不发送；派发仍在排队、执行或结果未知时会被拒绝。与旧路径一致，owner 代次变化后原应用仍可找到并结束自己的这一 turn；未关联的领取随后回到当前 owner 和代次，可按第 1 步重新领取。若回复已观察到出站，之后才发生接管与交还或 `configure`，原领取仍按 delivery 自己的 owner 和代次查 `reply_result`、关联并以 `completed` 结束：这只记账，不新增发送。网关此时与收尾一样只要求应用授权的代次不高于当前代次、领取代仍是原应用和原 Session，不要求当前绑定的 Session；宿主按创建所属的那一代核对原派发和发件记录。新建仍需当前绑定。
 
 ### 存储约束和验证
 

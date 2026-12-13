@@ -201,9 +201,10 @@ class Gateway:
         grant = self.applications[client.application_id]
         entry = client.conversations[cid]
         # A turn may outlive its claim epoch, as on the legacy path. Recording
-        # or finishing it is not an effect, so it pins only this delivery's own
-        # claim generation, publisher, Session and thread. Creating and linking
-        # still require the current binding below.
+        # or finishing it, reading its reply result and linking its reply are
+        # not effects, so they pin only this delivery's own claim generation,
+        # publisher, Session and thread. Creating still requires the current
+        # binding below.
         owner, epoch = (shown.get("owner"), shown.get("epoch")) if transport else (
             entry["owner"], entry["expected_epoch"])
         expected = {"publisher": client.application_id, "owner": owner,
@@ -355,6 +356,18 @@ class Gateway:
                 raise GatewayError("invalid_params")
             return self._co(client, "inbox", "finish-turn", "--delivery-id", shown["delivery_id"],
                             "--token", params["token"], "--status", params["status"], *reply_pin)
+        if observed_reply.selected(method, params) and method != "create_reply_once":
+            # Reading a created reply's result and linking it are bookkeeping
+            # for a send its own claim generation made under the delivery's
+            # owner and epoch. Like finishing the turn, they may follow a
+            # takeover, handback or configure; the Rust coordinator proves the
+            # send against that generation.
+            binding = self._route(client, cid)
+            grant_epoch = client.conversations[cid]["expected_epoch"]
+            if grant_epoch > binding["epoch"]:
+                raise GatewayError("binding_changed")
+            shown = self._transport_show(client, cid, pin, binding, params["delivery_id"], grant_epoch)
+            return self._publisher_reply(client, method, params, binding, pin, shown)
         binding = self._binding(client, cid, pin)
         if opted and binding.get("reply_policy") != "authorized":
             raise GatewayError("binding_changed")
@@ -471,16 +484,19 @@ class Gateway:
 
     def _publisher_reply(self, client, method, params, binding, pin, shown):
         cid = params["conversation_id"]
-        if ("_reply_pin" not in shown or binding.get("owner_session_ref") != pin["session_ref"]
+        live = method == "create_reply_once"
+        if ("_reply_pin" not in shown or (live and binding.get("owner_session_ref") != pin["session_ref"])
                 or shown.get("session_ref") != pin["session_ref"]
                 or shown.get("thread_id") != pin["thread_id"] or shown.get("turn_id") != params["turn_id"]
                 or type(shown.get("delivery_id")) is not int
                 or (method != "reply_result" and (shown.get("status") != "claimed"
                     or shown.get("turn_state") != "recorded" or shown.get("token") != params["token"]))):
             raise GatewayError("delivery_out_of_scope")
+        # Creating runs under the current binding, which _show matched to the
+        # delivery; the other methods name the delivery's own owner and epoch.
         scope = {"conversation_id": cid, "delivery_id": params["delivery_id"],
                  "channel_state_dir": str(client.conversations[cid]["state_dir"]),
-                 "owner": binding["owner"], "expected_epoch": binding["epoch"],
+                 "owner": shown["owner"], "expected_epoch": shown["epoch"],
                  "session_ref": pin["session_ref"], "thread_id": pin["thread_id"],
                  "turn_id": params["turn_id"], "publisher": client.application_id,
                  "request_id": client.full_request_id(params["request_id"]), "creation_id": params["creation_id"]}
