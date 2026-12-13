@@ -178,7 +178,7 @@ wx-agent dispatch --config /ABS/private/conversations.json run --seconds 3600
 | 方法 | 在共同参数上增加 | 有效结果 |
 | --- | --- | --- |
 | `create_reply_once` | 原领取 `token`、精确 `text` | 仅新建成功返回 `managed_queued` 和次数 0。此时没有发送尝试。 |
-| `reply_result` | 无 | 只读原创建记录。原 turn 已关联、已结束，或其后发生接管、交还或 `configure` 时仍可查证。 |
+| `reply_result` | 无 | 只读原创建记录。原 turn 已关联、已结束，或其后发生接管、交还或不改变 owner 的 `configure` 时仍可查证。 |
 | `complete_observed_reply` | 原领取 `token`、非空 `reason`，最长 512 字节 | 只关联原已观察到的第一次尝试。仅返回原 `delivery_id`、`decision: "reply"`、`status: "replied"` 和完整 `request_id`。 |
 
 前两项均只返回 `application_id`、`conversation_id`、带应用前缀的 `request_id`、`creation_id`、`text_sha256`、`status` 和 `attempt_number`。调用方逐项比对冻结记录。网关不会返回正文、路径或原始证据。`reply_result` 的状态只有 `managed_queued`（次数 0），或 `attempt_recorded`、`ui_observed`、`recipient_confirmed`、`failed`、`indeterminate`（次数 1）。
@@ -188,11 +188,17 @@ wx-agent dispatch --config /ABS/private/conversations.json run --seconds 3600
 | 错误码 | 方法 | 含义与处理 |
 | --- | --- | --- |
 | `already_created` | `create_reply_once` | 该 delivery 已有完全相同的创建，`creation_id`、原键、原 turn 和文字摘要都一致。用原参数查 `reply_result`。 |
-| `creation_conflict` | `create_reply_once`、`reply_result` | 该 delivery 已有不同的创建，或其规范键已被旧入口或其他应用占用。停止并交宿主复核，不得换键或改 `creation_id`。 |
-| `not_found` | `reply_result` | 该 delivery 还没有任何创建，规范键也未被占用。创建是单一事务，所以此前未知的创建没有提交。可用完全相同的冻结参数再调用一次 `create_reply_once`；并发或重复调用只会得到 `already_created`。 |
+| `creation_conflict` | `create_reply_once`、`reply_result`、`complete_observed_reply` | 该 delivery 已有不同的创建，或其规范键已被旧入口或其他应用占用；关联时还包括创建属于另一代领取（例如原 turn 结束后重新领取的新一代）。停止并交宿主复核，不得换键或改 `creation_id`。 |
+| `not_found` | `reply_result`、`complete_observed_reply` | 该 delivery 还没有任何创建，规范键也未被占用。创建是单一事务，所以此前未知的创建没有提交。可用完全相同的冻结参数再调用一次 `create_reply_once`；并发或重复调用只会得到 `already_created`。关联时表示没有可关联的回复。 |
 
 4. 创建后或进程重启时只用原参数查 `reply_result`。处于 `managed_queued/0` 或 `attempt_recorded/1` 时等待原记录变化。只有 `ui_observed/1` 或 `recipient_confirmed/1` 能关联。前者仅证明本机观察到出站。`failed/1` 表示派发已停止且这条回复确定没有发出：第一次尝试明确失败、宿主已阻塞该派发；或结果不明的尝试经维护者 `dispatch abandon-unsent` 复核为未提交（`abandoned_pre_submit`），或被文字发送按钮守卫拒绝（`text_button_guard_rejected`），派发已结束。（`image_prepare_rejected` 同样证明未提交，但只出现在图片发送上。）这些都永不重试：用 `finish_turn(status="failed")` 释放 Session，再用 `complete` 登记 `skip`、`defer` 或 `draft`，不要再创建。派发在任何尝试之前被宿主阻塞时，`reply_result` 仍为 `result_unknown`，交宿主复核；复核后同样可以 `failed` 结束并登记非回复决定，此后该回复不会再发送。结果不明、活跃写入、权限变化或任一身份和摘要不符都要暂停复核。网络超时和 `result_unknown` 不允许换键；只有 `reply_result` 明确返回 `not_found` 后，才可按上表用原参数再创建。
-5. 先确认 `inbox_show` 已为 `replied`，关联完整原键，再从 `transport_status` 核对同一条 `recorded` turn 和原 `transport_token`，调用 `finish_turn(status="completed")`。完成关联时领取令牌清空，transport 令牌仍供收尾使用。若关联响应丢失，先读原决定，禁止再次盲写。若已是 `replied/completed`，核对已无活跃 transport 即可。创建后只有派发已经停止（第一次尝试明确失败、尚未尝试即被阻塞，或已证明未提交）时才能以 `failed` 或 `interrupted` 结束，结束即让该回复永不发送；派发仍在排队、执行或结果未知时会被拒绝。与旧路径一致，owner 代次变化后原应用仍可找到并结束自己的这一 turn；未关联的领取随后回到当前 owner 和代次，可按第 1 步重新领取。若回复已观察到出站，之后才发生接管与交还或 `configure`，原领取仍按 delivery 自己的 owner 和代次查 `reply_result`、关联并以 `completed` 结束：这只记账，不新增发送。网关此时与收尾一样只要求应用授权的代次不高于当前代次、领取代仍是原应用和原 Session，不要求当前绑定的 Session；宿主按创建所属的那一代核对原派发和发件记录。新建仍需当前绑定。
+5. 先确认 `inbox_show` 已为 `replied`，关联完整原键，再从 `transport_status` 核对同一条 `recorded` turn 和原 `transport_token`，调用 `finish_turn(status="completed")`。完成关联时领取令牌清空，transport 令牌仍供收尾使用。若关联响应丢失，先读原决定，禁止再次盲写。若已是 `replied/completed`，核对已无活跃 transport 即可。创建后只有派发已经停止（第一次尝试明确失败、尚未尝试即被阻塞，或已证明未提交）时才能以 `failed` 或 `interrupted` 结束，结束即让该回复永不发送；派发仍在排队、执行或结果未知时会被拒绝。与旧路径一致，owner 代次变化后原应用仍可找到并结束自己的这一 turn；未关联的领取随后回到当前 owner 和代次，可按第 1 步重新领取。若回复已观察到出站，之后才发生接管与交还或不改变 owner 的 `configure`，原领取仍按 delivery 自己的 owner 和代次查 `reply_result`、关联并以 `completed` 结束：这只记账，不新增发送。网关此时与收尾一样只要求应用授权的代次不高于当前代次、领取代仍是原应用和原 Session，不要求当前绑定的 Session；宿主按创建所属的那一代核对原派发和发件记录。新建仍需当前绑定。
+6. 发布应用的 turn 处于 `reserved` 或 `recorded` 时，宿主拒绝改变 owner 的 `configure`，错误中给出 delivery、发布应用和收尾命令：换了 owner 之后，原应用就无法再查证、关联或结束这条 turn。先让应用按第 4、5 步结束它，再改 owner。应用已不可用时，由本机维护者处理（`TRANSPORT_TOKEN` 取自 `wx-cli coordinator --state-dir … inbox show --delivery-id N --owner 当前OWNER` 的 `transport_token`，`THREAD` 为策略中的固定线程）：
+   - 回复已观察到出站：`wx-cli coordinator --state-dir … inbox link-created-reply` 从标准输入读入 `{"scope": {...}, "token": "TRANSPORT_TOKEN", "reason": "..."}`，`scope` 为原创建的完整范围（会话、channel 目录、delivery、delivery 自己的 owner 和代次、发布应用、Session、线程、原 turn、带前缀的原键、`creation_id`）；再执行 `inbox finish-turn --delivery-id N --token TRANSPORT_TOKEN --status completed --reply-publisher APP --reply-thread THREAD`。
+   - 没有创建，或回复已停止（明确失败、已阻塞、已证明未提交）：`inbox finish-turn … --status failed`（或 `interrupted`），同样带 `--reply-publisher`、`--reply-thread`。
+   - 回复仍在排队：先 `takeover`，排队的派发在任何尝试之前被阻塞；再以 `failed` 结束 turn，delivery 回到当前 owner 和代次；然后 `handback`。
+   - 结果不明：先按派发复核流程处理，不能直接结束。
+   结束后再执行改 owner 的 `configure`。turn 以 `interrupted` 或 `failed` 结束且没有登记决定时，新 owner 用 `inbox resume` 接手该 delivery。未参与应用的 turn 不受此限制，仍按旧路径在改 owner 后由原调用方结束。
 
 ### 存储约束和验证
 

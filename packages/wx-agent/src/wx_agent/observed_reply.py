@@ -18,10 +18,12 @@ FIELDS = {
 OPERATIONS = {"create_reply_once": "create-reply-once", "reply_result": "reply-result",
               "complete_observed_reply": "link-created-reply"}
 # Definite refusals: nothing was written. already_created means this exact
-# creation exists; creation_conflict means a different creation or a legacy use
-# of the delivery's key exists; not_found means nothing was created for it.
+# creation exists; creation_conflict means a different creation, a creation of
+# another claim generation (linking), or a legacy use of the delivery's key
+# exists; not_found means nothing was created for it.
 REFUSALS = {"create_reply_once": frozenset({"already_created", "creation_conflict"}),
-            "reply_result": frozenset({"not_found", "creation_conflict"})}
+            "reply_result": frozenset({"not_found", "creation_conflict"}),
+            "complete_observed_reply": frozenset({"not_found", "creation_conflict"})}
 
 
 def selected(method, params):

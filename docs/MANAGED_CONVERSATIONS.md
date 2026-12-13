@@ -16,7 +16,7 @@ wx-agent conversations --config /ABS/private/conversations.json configure \
   --id CONVERSATION --owner project-session-a --input pull --reply-policy observe
 ```
 
-新绑定默认 `observe`。已明确授权持续回复的会话迁移时选择 `--reply-policy authorized`，保留原授权；不要求重新逐条审批。`draft` 允许保留待审文案，不能发送。`configure` 返回 epoch；改 owner、输入方式或策略时带 `--expected-epoch` 比较更新。不要把“迁移”当成给未经授权的新聊天开放回复。
+新绑定默认 `observe`。已明确授权持续回复的会话迁移时选择 `--reply-policy authorized`，保留原授权；不要求重新逐条审批。`draft` 允许保留待审文案，不能发送。`configure` 返回 epoch；改 owner、输入方式或策略时带 `--expected-epoch` 比较更新。按原 delivery 回复的发布应用有 `reserved` 或 `recorded` turn 时，改 owner 会被拒绝，先按[应用接入](APPLICATION_CLIENT.md#请求和恢复)结束该 turn。不要把“迁移”当成给未经授权的新聊天开放回复。
 
 首次注册记录事件 cutover；历史消息不重新推送，旧 consumer 不回退。注册之后的入站无论 pull/push、暂停与否，都先进入 Rust inbox；输入方式只决定是否主动通知 Session。源事件更新与非文本保留引用；附件未同步仍为等待状态，不能直接记为已理解。只读分页不领取处理权、不确认 consumer，也不获取桌面锁。
 

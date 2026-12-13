@@ -76,11 +76,12 @@ class ObservedReplyTests(unittest.TestCase):
     def test_explicit_refusals_are_closed_per_method(self):
         self.assertEqual(observed_reply.refusal("reply_result", {"status": "not_found"}), "not_found")
         self.assertEqual(observed_reply.refusal("create_reply_once", {"status": "already_created"}), "already_created")
-        for method in ("create_reply_once", "reply_result"):
+        self.assertEqual(observed_reply.refusal("complete_observed_reply", {"status": "not_found"}), "not_found")
+        for method in ("create_reply_once", "reply_result", "complete_observed_reply"):
             self.assertEqual(observed_reply.refusal(method, {"status": "creation_conflict"}), "creation_conflict")
         for method, value in (("create_reply_once", {"status": "not_found"}),
                               ("reply_result", {"status": "already_created"}),
-                              ("complete_observed_reply", {"status": "creation_conflict"}),
+                              ("complete_observed_reply", {"status": "already_created"}),
                               ("reply_result", {"status": "not_found", "request_id": KEY}),
                               ("reply_result", {"status": "managed_queued"}), ("reply_result", RESULT),
                               ("reply_result", ["not_found"])):

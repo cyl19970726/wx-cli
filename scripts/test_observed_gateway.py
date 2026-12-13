@@ -151,8 +151,7 @@ class PublisherReplyTests(unittest.TestCase):
         self.refused("creation_conflict", "reply_result", **dict(self.query, creation_id=loser))
         self.assertEqual(self.call("reply_result", **dict(self.query, creation_id=winner))["creation_id"], winner)
         self.observe()
-        with self.assertRaises(GatewayUnknown):
-            self.call("complete_observed_reply", **dict(self.complete, creation_id=loser))
+        self.refused("creation_conflict", "complete_observed_reply", **dict(self.complete, creation_id=loser))
         self.assertEqual(self.counts(), (1, 1, 0, 1, 1))
 
     def test_explicit_refusals_write_nothing_and_differ_from_unknown(self):
@@ -457,19 +456,155 @@ class PublisherReplyTests(unittest.TestCase):
             self.call("complete", **self.lease, decision="skip", reason="Synthetic queued")
         with sqlite3.connect(self.db) as db:
             dispatch = db.execute("SELECT id FROM dispatch WHERE request_id=?", (self.full,)).fetchone()[0]
-            db.execute("UPDATE dispatch SET status='blocked', result='outbox_state_changed' WHERE id=?", (dispatch,))
+        self.set_dispatch("blocked", "outbox_state_changed")
+        # While the creating turn is live, owner review can return the
+        # zero-attempt dispatch to the queue.
+        restore = ("dispatch", "restore-queued", "--dispatch-id", dispatch, "--reason", "Synthetic owner review")
+        restored = self.run_cli(*restore)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertEqual(self.dispatch_row(), ("queued", "restored_before_attempt"))
+        self.set_dispatch("blocked", "outbox_state_changed")
         with self.assertRaises(GatewayUnknown):
             self.call("finish_turn", **self.lease, status="completed")
         self.assertEqual(self.call("finish_turn", **self.lease, status="failed")["turn_state"], "failed")
-        # Owner review can return the zero-attempt dispatch to the queue, but
-        # the creating turn has ended, so it is blocked again before any attempt.
-        restored = self.run_cli("dispatch", "restore-queued", "--dispatch-id", dispatch,
-                                "--reason", "Synthetic owner review")
-        self.assertEqual(restored.returncode, 0, restored.stderr)
+        # Once that turn ended the reply can never be sent: restoring is refused
+        # and nothing is queued.
+        refused = self.run_cli(*restore)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("created reply can no longer be sent", refused.stderr)
+        self.assertEqual(self.dispatch_row(), ("blocked", "outbox_state_changed"))
         self.fixture.cli("coordinator", self.fixture.ui, "dispatch", "resume")
         claim = self.fixture.cli("coordinator", self.fixture.ui, "dispatch", "claim", "--worker", "synthetic")
-        self.assertEqual((claim["status"], claim.get("reason")), ("blocked", "outbox_state_changed"))
+        self.assertEqual(claim["status"], "empty")
         self.assertEqual(self.counts(), (1, 1, 0, 1, 0))
+
+    def dispatch_row(self):
+        with sqlite3.connect(self.db) as db:
+            return db.execute("SELECT status,result FROM dispatch WHERE request_id=?", (self.full,)).fetchone()
+
+    def test_link_refusals_are_definite(self):
+        self.record()
+        self.next_message()
+        self.refused("not_found", "complete_observed_reply", **self.complete)
+        self.call("create_reply_once", **self.create)
+        self.refused("creation_conflict", "complete_observed_reply", **dict(self.complete, creation_id="c" * 32))
+        epoch = self.owner()["epoch"]
+        for action, expected in (("takeover", epoch), ("handback", epoch + 1)):
+            done = self.run_cli(action, "--conversation-id", self.cid, "--expected-epoch", expected)
+            self.assertEqual(done.returncode, 0, done.stderr)
+        dispatch = self.dispatch_row()
+        self.assertEqual(dispatch, ("blocked", "control_epoch_changed"))
+        self.assertEqual(self.call("finish_turn", **self.lease, status="failed")["turn_state"], "failed")
+        # A later claim generation can neither link the earlier creation nor
+        # have it restored to the queue.
+        self.regrant(epoch + 2)
+        claim = self.call("inbox_claim")
+        self.assertEqual((claim["delivery_id"], claim["epoch"]), (self.delivery, epoch + 2))
+        lease = {"delivery_id": self.delivery, "token": claim["token"]}
+        self.call("reserve_turn", **lease)
+        self.call("record_turn", **lease, turn_id="native-turn-2")
+        later = dict(self.complete, turn_id="native-turn-2", token=claim["token"])
+        self.refused("creation_conflict", "complete_observed_reply", **later)
+        self.observe()
+        self.refused("creation_conflict", "complete_observed_reply", **later)
+        with sqlite3.connect(self.db) as db:
+            dispatch_id = db.execute("SELECT id FROM dispatch WHERE request_id=?", (self.full,)).fetchone()[0]
+            db.execute("UPDATE dispatch SET status='blocked', result='control_epoch_changed' WHERE id=?", (dispatch_id,))
+        with sqlite3.connect(self.out) as db:
+            db.execute("UPDATE managed_control SET gate=1")
+            db.execute("UPDATE outgoing_intent SET status='managed_queued',attempt_number=0,result_evidence=NULL")
+            db.execute("DELETE FROM outgoing_attempt")
+            db.execute("UPDATE managed_control SET gate=0")
+        refused = self.run_cli("dispatch", "restore-queued", "--dispatch-id", dispatch_id,
+                               "--reason", "Synthetic owner review")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("created reply can no longer be sent", refused.stderr)
+        self.assertEqual(self.row(), ("claimed", "recorded", epoch + 2))
+        self.assertEqual(self.counts()[2], 0)
+
+    def configure_owner(self, owner):
+        current = self.owner()
+        return self.run_cli("configure", "--conversation-id", self.cid, "--expected-epoch", current["epoch"],
+                            "--owner", owner, "--input", current["input"], "--reply-policy", "authorized")
+
+    def assert_owner_change_refused(self):
+        refused = self.configure_owner("synthetic_owner_b")
+        self.assertNotEqual(refused.returncode, 0)
+        for part in (f"delivery {self.delivery} has a recorded turn of publisher app_a", "inbox finish-turn",
+                     f"--reply-publisher app_a --reply-thread {self.pin['thread_id']}"):
+            self.assertIn(part, refused.stderr)
+        self.assertNotIn(self.lease["token"], refused.stderr)
+        self.assertEqual(self.owner()["owner"], "synthetic_app_a_owner")
+
+    def claim_as(self, owner):
+        done = self.run_cli("inbox", "claim", "--conversation-id", self.cid, "--owner", owner,
+                            "--expected-epoch", self.owner()["epoch"])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def test_owner_change_waits_for_an_open_publisher_turn(self):
+        self.record()
+        self.assert_owner_change_refused()
+        # The publisher ends its turn; the new owner takes the delivery over
+        # with an explicit resume, as for any undecided terminal turn.
+        self.assertEqual(self.call("finish_turn", **self.lease, status="interrupted")["turn_state"], "interrupted")
+        done = self.configure_owner("synthetic_owner_b")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        epoch = self.owner()["epoch"]
+        resumed = self.run_cli("inbox", "resume", "--delivery-id", self.delivery, "--owner", "synthetic_owner_b",
+                               "--expected-epoch", epoch)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        claim = self.claim_as("synthetic_owner_b")
+        self.assertEqual((claim["delivery_id"], claim["owner"], claim["epoch"]),
+                         (self.delivery, "synthetic_owner_b", epoch))
+
+    def test_owner_change_after_a_reply_seen_sent_waits_for_the_link(self):
+        self.record()
+        self.next_message()
+        self.call("create_reply_once", **self.create)
+        self.observe()
+        self.assert_owner_change_refused()
+        self.call("complete_observed_reply", **self.complete)
+        self.assertEqual(self.call("finish_turn", **self.lease, status="completed")["turn_state"], "completed")
+        done = self.configure_owner("synthetic_owner_b")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.claim_as("synthetic_owner_b")["delivery_id"], self.delivery + 1)
+        self.assertEqual(self.row(), ("replied", "completed", 1))
+
+    def test_owner_change_with_a_queued_reply_after_operator_recovery(self):
+        self.record()
+        self.next_message()
+        self.call("create_reply_once", **self.create)
+        self.assert_owner_change_refused()
+        # Operator recovery without the publisher: take over (the queued reply
+        # is blocked before any attempt), finish the publisher's turn directly,
+        # hand back, then change the owner.
+        epoch = self.owner()["epoch"]
+        done = self.run_cli("takeover", "--conversation-id", self.cid, "--expected-epoch", epoch)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.dispatch_row(), ("blocked", "control_epoch_changed"))
+        finish = ("inbox", "finish-turn", "--delivery-id", self.delivery, "--token", self.lease["token"],
+                  "--status", "failed")
+        self.assertNotEqual(self.run_cli(*finish).returncode, 0)
+        done = self.run_cli(*finish, "--reply-publisher", "app_a", "--reply-thread", self.pin["thread_id"])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.row(), ("pending", None, epoch + 1))
+        done = self.run_cli("handback", "--conversation-id", self.cid, "--expected-epoch", epoch + 1)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        done = self.configure_owner("synthetic_owner_b")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        claim = self.claim_as("synthetic_owner_b")
+        self.assertEqual((claim["delivery_id"], claim["epoch"]), (self.delivery, epoch + 3))
+        skipped = self.run_cli("inbox", "complete", "--delivery-id", self.delivery, "--token", claim["token"],
+                               "--decision", "skip", "--reason", "Synthetic reply never sent")
+        self.assertEqual(skipped.returncode, 0, skipped.stderr)
+        self.assertEqual(self.counts(), (1, 1, 1, 1, 0))
+
+    def test_owner_change_with_a_legacy_turn_is_unchanged(self):
+        self.record(legacy=True)
+        done = self.configure_owner("synthetic_owner_b")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.row(), ("claimed", "recorded", 1))
 
     def proven_unsent_is_set_aside(self, result):
         self.record()
