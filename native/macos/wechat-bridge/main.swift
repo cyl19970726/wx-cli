@@ -549,13 +549,14 @@ private func readSelectedDraft(_ state: VisualStage, step: String, expected: Str
     try await Task.sleep(nanoseconds: 200_000_000)
     _ = try await freshVisual(state, step: "\(step)-before-copy", draft: nil)
 
-    let snapshot = try ClipboardSnapshot.capture()
-    let sentinel = "CODEX-COPY-\(UUID().uuidString)"
-    let ownedCount = try setClipboardString(sentinel, snapshot: snapshot)
-    var restorableCount = ownedCount
+    let clipboard = try ComposerClipboard(sentinel: "CODEX-COPY-\(UUID().uuidString)")
+    let sentinel = clipboard.sentinel
+    let ownedCount = clipboard.ownedCount
+    let outcome: Result<String, Error>
     do {
         _ = try await freshVisual(state, step: "\(step)-copy-ready", draft: nil)
         guard NSPasteboard.general.changeCount == ownedCount else { throw Failure("Clipboard changed before Copy") }
+        clipboard.pressingCopy()
         try key(8, command: true) // Command-C.
         try await Task.sleep(nanoseconds: 200_000_000)
         let board = NSPasteboard.general
@@ -587,15 +588,22 @@ private func readSelectedDraft(_ state: VisualStage, step: String, expected: Str
                                               clipboardText: copied, visualBlank: visuallyBlank) else {
             throw Failure("Copied composer text does not exactly match expected draft")
         }
-        restorableCount = afterCount
-        try snapshot.restore(ifCurrentCount: restorableCount)
-        return VisualParameters.canonicalNewlines(expected)
+        outcome = .success(VisualParameters.canonicalNewlines(expected))
     } catch {
-        if NSPasteboard.general.changeCount == restorableCount {
-            try? snapshot.restore(ifCurrentCount: restorableCount)
-        }
-        throw error
+        outcome = .failure(error)
     }
+    // Snapshot, read, restore, refuse: a non-empty composer's copied draft
+    // never stays in the clipboard to stop the next send's snapshot.
+    return try clipboard.finish(outcome) { recordClipboard($0, state: state, step: step) }
+}
+
+/// A composer read that could not put the clipboard back left the helper's
+/// neutral text there; record that with the attempt's evidence.
+private func recordClipboard(_ settled: ClipboardRestoration, state: VisualStage, step: String) {
+    guard settled == .neutral else { return }
+    save(["id": state.id, "step": step, "clipboard": "neutral_text",
+          "reason": "snapshot could not be restored after the composer read"],
+         to: outputDirectory.appendingPathComponent("\(state.id).\(step).clipboard-reset.json"))
 }
 
 private func pastePlainText(_ state: VisualStage, step: String) async throws {
@@ -673,15 +681,16 @@ private func readSelectedImage(_ state: VisualStage, image: LoadedImage,
     try key(0, command: true)
     try await Task.sleep(nanoseconds: 200_000_000)
     _ = try await freshVisual(state, step: "\(step)-before-copy", draft: nil)
-    let snapshot = try ClipboardSnapshot.capture()
-    let sentinel = "CODEX-IMAGE-COPY-\(UUID().uuidString)"
-    let owned = try setClipboardString(sentinel, snapshot: snapshot)
-    var verifiedCopyCount: Int?
+    let clipboard = try ComposerClipboard(sentinel: "CODEX-IMAGE-COPY-\(UUID().uuidString)")
+    let sentinel = clipboard.sentinel
+    let owned = clipboard.ownedCount
+    let outcome: Result<String, Error>
     do {
         _ = try await freshVisual(state, step: "\(step)-copy-ready", draft: nil)
         guard NSPasteboard.general.changeCount == owned else {
             throw Failure("Clipboard changed before image Copy")
         }
+        clipboard.pressingCopy()
         try key(8, command: true)
         try await Task.sleep(nanoseconds: 250_000_000)
         let board = NSPasteboard.general
@@ -710,7 +719,6 @@ private func readSelectedImage(_ state: VisualStage, image: LoadedImage,
         }
         let (type, provenCount) = try copiedImageReplacingSentinel(
             from: board, ownedCount: owned, sentinel: sentinel, expected: image.pixels)
-        verifiedCopyCount = provenCount
         try await Task.sleep(nanoseconds: 200_000_000)
         guard board.changeCount == provenCount else {
             throw Failure("Clipboard changed after image evidence capture")
@@ -719,17 +727,12 @@ private func readSelectedImage(_ state: VisualStage, image: LoadedImage,
         guard board.changeCount == provenCount else {
             throw Failure("Clipboard changed during image evidence capture")
         }
-        try snapshot.restore(ifCurrentCount: provenCount)
-        return type
+        outcome = .success(type)
     } catch {
-        let board = NSPasteboard.general
-        if board.changeCount == owned && board.string(forType: .string) == sentinel {
-            try? snapshot.restore(ifCurrentCount: owned)
-        } else if let verifiedCopyCount, board.changeCount == verifiedCopyCount {
-            try? snapshot.restore(ifCurrentCount: verifiedCopyCount)
-        }
-        throw error
+        outcome = .failure(error)
     }
+    // Same order as the text read: whatever the Copy wrote never stays.
+    return try clipboard.finish(outcome) { recordClipboard($0, state: state, step: step) }
 }
 
 private struct FocusInputs {

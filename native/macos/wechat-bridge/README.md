@@ -231,6 +231,18 @@ unobserved change in the tiny interval between the final count check and
 restoration cannot be ruled out. Large or unreadable clipboard items stop the
 command rather than being discarded.
 
+A composer read (text or image) is the exception once the helper presses Copy:
+the clipboard then holds what the helper's own Copy wrote. When the composer is
+not empty that is WeChat's rich-text draft, which the next send could not
+snapshot ("Cannot snapshot a clipboard item"). So every composer read runs in
+the order snapshot, read, restore, refuse: after Copy the saved snapshot goes
+back whatever the read found, before a mismatch stops the command, and a change
+another app makes during that read is overwritten. If the snapshot cannot go
+back exactly, the helper writes the fixed text `WX-BRIDGE-CLIPBOARD-RESET`
+instead, records `<id>.<step>.clipboard-reset.json` with the attempt's
+evidence, and the read fails. Before Copy the rule above still applies. A
+non-empty composer is still never pasted over.
+
 Posting a Send click is **not delivery proof**; verify independently with the
 authorized test account. A failed step may leave a partial draft. `./test-parameters.sh`
 runs local, no-GUI checks of text validation, line-ending comparison,
