@@ -213,7 +213,7 @@ class PublisherReplyTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.counts(), (1, 1, 0, 1, 0))
 
-    def test_terminal_scope_requires_original_app_grant_epoch_and_completed(self):
+    def test_terminal_scope_requires_original_generation_and_completed(self):
         self.record()
         self.call("create_reply_once", **self.create)
         self.observe()
@@ -246,12 +246,235 @@ class PublisherReplyTests(unittest.TestCase):
                                     capture_output=True, timeout=15)
             self.assertNotEqual(direct.returncode, 0)
         with sqlite3.connect(self.db) as db:
-            db.execute("UPDATE binding SET epoch=epoch+1 WHERE conversation_id=?", (self.cid,))
-        reject_transport(self.client)
-        with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute("SELECT turn_state FROM delivery WHERE id=?", (self.delivery,)).fetchone(),
                              ("recorded",))
+            db.execute("UPDATE binding SET epoch=epoch+1 WHERE conversation_id=?", (self.cid,))
+        # As on the legacy path, the linked turn outlives its claim epoch. Only
+        # the original app's own claim generation can still find and finish it;
+        # reading the delivery or acting on it otherwise needs the current epoch.
+        reject_transport(self.clients["app_b"])
+        with self.assertRaises(GatewayRejected):
+            self.call("inbox_show", delivery_id=self.delivery)
+        listed = self.call("transport_status")["deliveries"]
+        self.assertEqual([(row["delivery_id"], row["status"]) for row in listed], [(self.delivery, "replied")])
+        for end in ("failed", "interrupted"):
+            with self.assertRaises(GatewayUnknown):
+                self.call("finish_turn", **self.lease, status=end)
+        self.assertEqual(self.call("finish_turn", **self.lease, status="completed")["turn_state"], "completed")
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("SELECT status,turn_state FROM delivery WHERE id=?", (self.delivery,)).fetchone(),
+                             ("replied", "completed"))
+        self.assertEqual(self.call("transport_status")["deliveries"], [])
         self.assertEqual(self.counts(), (1, 1, 1, 1, 1))
+
+    # Liveness of a pinned delivery. Each new lease token is a new claim
+    # generation; earlier generations can no longer create, dispatch or link.
+    def run_cli(self, *args):
+        return subprocess.run([str(base.app_fixture.BINARY), "coordinator", "--state-dir", str(self.fixture.ui),
+                               *map(str, args)], capture_output=True, text=True, timeout=30)
+
+    def owner(self):
+        return self.fixture.cli("coordinator", self.fixture.ui, "status", "--conversation-id", self.cid)
+
+    def regrant(self, epoch):
+        path = self.root / "app_a" / "application.json"
+        config = json.loads(path.read_text())
+        config["conversations"][self.cid]["expected_epoch"] = epoch
+        path.write_text(json.dumps(config))
+        path.chmod(0o600)
+
+    def row(self):
+        with sqlite3.connect(self.db) as db:
+            return db.execute("SELECT status,turn_state,epoch FROM delivery WHERE id=?", (self.delivery,)).fetchone()
+
+    def generations(self):
+        with sqlite3.connect(self.db) as db:
+            return db.execute("SELECT COUNT(*) FROM publisher_reply_claim WHERE delivery_id=?",
+                              (self.delivery,)).fetchone()[0]
+
+    def claim_only(self):
+        claim = self.call("inbox_claim")
+        self.delivery = claim["delivery_id"]
+        self.lease = {"delivery_id": self.delivery, "token": claim["token"]}
+        self.key = f"reply-{self.cid}-{self.delivery}"
+        self.full = "app_a." + self.key
+        self.query = {"delivery_id": self.delivery, "request_id": self.key,
+                      "creation_id": "b" * 32, "turn_id": "native-turn"}
+        return claim
+
+    def resume(self):
+        owner = self.owner()
+        done = self.run_cli("inbox", "resume", "--delivery-id", self.delivery, "--owner", owner["owner"],
+                            "--expected-epoch", owner["epoch"])
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def reclaim_and_create(self, epoch=1, turn="native-turn-2"):
+        old = self.lease
+        claim = self.call("inbox_claim")
+        self.assertEqual((claim["delivery_id"], claim["epoch"]), (self.delivery, epoch))
+        self.assertNotEqual(claim["token"], old["token"])
+        lease = {"delivery_id": self.delivery, "token": claim["token"]}
+        with self.assertRaises(GatewayClientError):
+            self.call("reserve_turn", **old)
+        self.call("reserve_turn", **lease)
+        self.call("record_turn", **lease, turn_id=turn)
+        query = dict(self.query, turn_id=turn)
+        created = self.call("create_reply_once", **dict(query, token=claim["token"], text=self.text))
+        self.assertEqual((created["status"], created["attempt_number"]), ("managed_queued", 0))
+        self.assertEqual(self.call("reply_result", **query), created)
+        self.lease = lease
+        return lease
+
+    def fail_first_attempt(self):
+        with sqlite3.connect(self.out) as db:
+            db.execute("UPDATE managed_control SET gate=1")
+            db.execute("UPDATE outgoing_intent SET status='failed',attempt_number=1,result_evidence='synthetic'")
+            db.execute("INSERT INTO outgoing_attempt(request_id,attempt_number,status,result_evidence,claimed_at,finished_at)"
+                       " VALUES(?,1,'failed','synthetic',1,2)", (self.full,))
+            db.execute("UPDATE managed_control SET gate=0")
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE dispatch SET status='blocked', result='failed_requires_review' WHERE request_id=?",
+                       (self.full,))
+
+    def test_expired_lease_is_claimed_again_as_a_new_generation(self):
+        self.call("binding")
+        self.claim_only()
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE delivery SET lease_until=1 WHERE id=?", (self.delivery,))
+        # A legacy caller can take the expired lease; it gains no publisher pin.
+        owner = self.owner()
+        legacy = self.run_cli("inbox", "claim", "--conversation-id", self.cid, "--owner", owner["owner"],
+                              "--expected-epoch", owner["epoch"])
+        self.assertEqual(legacy.returncode, 0, legacy.stderr)
+        self.assertEqual(json.loads(legacy.stdout)["delivery_id"], self.delivery)
+        shown = self.run_cli("inbox", "show", "--delivery-id", self.delivery, "--owner", owner["owner"])
+        self.assertNotIn("_reply_pin", json.loads(shown.stdout))
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE delivery SET lease_until=1 WHERE id=?", (self.delivery,))
+        self.reclaim_and_create()
+        self.assertEqual(self.generations(), 2)
+        self.assertEqual(self.counts(), (1, 1, 0, 1, 0))
+
+    def test_resumed_turn_and_deferred_item_are_claimed_again(self):
+        self.call("binding")
+        self.claim_only()
+        self.call("complete", **self.lease, decision="defer", reason="Synthetic later")
+        self.resume()
+        self.assertEqual(self.row(), ("pending", None, 1))
+        claim = self.call("inbox_claim")
+        self.lease = {"delivery_id": self.delivery, "token": claim["token"]}
+        self.call("reserve_turn", **self.lease)
+        self.call("record_turn", **self.lease, turn_id="native-turn")
+        self.call("finish_turn", **self.lease, status="interrupted")
+        self.resume()
+        self.reclaim_and_create(turn="native-turn-3")
+        self.assertEqual(self.generations(), 3)
+        self.assertEqual(self.counts(), (1, 1, 1, 1, 0))
+
+    def test_takeover_handback_and_configure_are_claimed_again(self):
+        self.call("binding")
+        self.claim_only()
+        epoch = self.owner()["epoch"]
+        for action, expected in (("takeover", epoch), ("handback", epoch + 1)):
+            done = self.run_cli(action, "--conversation-id", self.cid, "--expected-epoch", expected)
+            self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.row(), ("pending", None, epoch + 2))
+        self.regrant(epoch + 2)
+        claim = self.call("inbox_claim")
+        self.assertEqual((claim["delivery_id"], claim["epoch"]), (self.delivery, epoch + 2))
+        self.lease = {"delivery_id": self.delivery, "token": claim["token"]}
+        owner = self.owner()
+        done = self.run_cli("configure", "--conversation-id", self.cid, "--expected-epoch", epoch + 2,
+                            "--owner", owner["owner"], "--input", owner["input"], "--reply-policy", "authorized")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.row(), ("pending", None, epoch + 3))
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE binding SET session_ref=? WHERE conversation_id=?", (self.pin["session_ref"], self.cid))
+        self.regrant(epoch + 3)
+        self.reclaim_and_create(epoch=epoch + 3)
+        self.assertEqual(self.generations(), 3)
+
+    def test_epoch_change_during_turn_finishes_rehomes_and_is_claimed_again(self):
+        self.record()
+        epoch = self.owner()["epoch"]
+        for action, expected in (("takeover", epoch), ("handback", epoch + 1)):
+            done = self.run_cli(action, "--conversation-id", self.cid, "--expected-epoch", expected)
+            self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.row(), ("claimed", "recorded", epoch))
+        # The original publisher finishes its own turn under the old grant.
+        self.assertEqual(self.call("finish_turn", **self.lease, status="interrupted")["turn_state"], "interrupted")
+        self.assertEqual(self.row(), ("pending", None, epoch + 2))
+        self.regrant(epoch + 2)
+        self.reclaim_and_create(epoch=epoch + 2)
+        self.assertEqual(self.counts(), (1, 1, 0, 1, 0))
+
+    def test_failed_first_attempt_finishes_failed_and_is_set_aside(self):
+        self.record()
+        with sqlite3.connect(self.state / "channel.sqlite3") as db:
+            db.execute("INSERT INTO channel_events(kind,server_id,message_json) VALUES('message_observed',901,?)",
+                       (json.dumps({"sort_seq": 101, "server_id": 901, "msg_type": 1, "sub_type": 0,
+                                    "sender": "synthetic_member", "talker": "synthetic_group@chatroom",
+                                    "create_time": 1700000001, "content": {"Text": "Synthetic next"}, "status": 0}),))
+        self.fixture.cli("coordinator", self.fixture.ui, "inbox", "reconcile", "--conversation-id", self.cid)
+        created = self.call("create_reply_once", **self.create)
+        with self.assertRaises(GatewayUnknown):
+            self.call("finish_turn", **self.lease, status="failed")
+        self.fail_first_attempt()
+        self.assertEqual(self.call("reply_result", **self.query), dict(created, status="failed", attempt_number=1))
+        with self.assertRaises(GatewayUnknown):
+            self.call("finish_turn", **self.lease, status="completed")
+        self.assertEqual(self.call("finish_turn", **self.lease, status="failed")["turn_state"], "failed")
+        with self.assertRaises(GatewayClientError):
+            self.call("create_reply_once", **dict(self.create, creation_id="c" * 32))
+        self.assertEqual(self.call("inbox_claim")["status"], "empty")
+        done = self.call("complete", **self.lease, decision="skip", reason="Synthetic send failed")
+        self.assertEqual((done["status"], done["request_id"]), ("skipped", None))
+        self.assertEqual(self.call("inbox_claim")["delivery_id"], self.delivery + 1)
+        self.assertEqual(self.counts(), (1, 1, 1, 1, 1))
+
+    def test_blocked_unsent_reply_finishes_failed_and_is_never_sent(self):
+        self.record()
+        self.call("create_reply_once", **self.create)
+        with self.assertRaises(GatewayUnknown):
+            self.call("finish_turn", **self.lease, status="failed")
+        with self.assertRaises(GatewayUnknown):
+            self.call("complete", **self.lease, decision="skip", reason="Synthetic queued")
+        with sqlite3.connect(self.db) as db:
+            dispatch = db.execute("SELECT id FROM dispatch WHERE request_id=?", (self.full,)).fetchone()[0]
+            db.execute("UPDATE dispatch SET status='blocked', result='outbox_state_changed' WHERE id=?", (dispatch,))
+        with self.assertRaises(GatewayUnknown):
+            self.call("finish_turn", **self.lease, status="completed")
+        self.assertEqual(self.call("finish_turn", **self.lease, status="failed")["turn_state"], "failed")
+        # Owner review can return the zero-attempt dispatch to the queue, but
+        # the creating turn has ended, so it is blocked again before any attempt.
+        restored = self.run_cli("dispatch", "restore-queued", "--dispatch-id", dispatch,
+                                "--reason", "Synthetic owner review")
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.fixture.cli("coordinator", self.fixture.ui, "dispatch", "resume")
+        claim = self.fixture.cli("coordinator", self.fixture.ui, "dispatch", "claim", "--worker", "synthetic")
+        self.assertEqual((claim["status"], claim.get("reason")), ("blocked", "outbox_state_changed"))
+        self.assertEqual(self.counts(), (1, 1, 0, 1, 0))
+
+    def test_journal_write_during_dispatch_claim_leaves_send_queued(self):
+        self.record()
+        self.call("create_reply_once", **self.create)
+        self.fixture.cli("coordinator", self.fixture.ui, "dispatch", "resume")
+        for journal in (self.state / "channel.sqlite3", self.out):
+            writer = sqlite3.connect(journal, isolation_level=None)
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("CREATE TABLE synthetic_write(x)")
+            self.assertTrue(Path(str(journal) + "-journal").exists())
+            try:
+                claim = self.fixture.cli("coordinator", self.fixture.ui, "dispatch", "claim", "--worker", "synthetic")
+            finally:
+                writer.execute("ROLLBACK")
+                writer.close()
+            self.assertEqual((claim["status"], claim["reason"]), ("busy", "journal_write_in_progress"))
+            with sqlite3.connect(self.db) as db:
+                self.assertEqual(db.execute("SELECT status,result FROM dispatch").fetchall(), [("queued", None)])
+        claim = self.fixture.cli("coordinator", self.fixture.ui, "dispatch", "claim", "--worker", "synthetic")
+        self.assertEqual((claim["status"], claim["request_id"]), ("claimed", self.full))
+        self.assertEqual(self.counts(), (1, 1, 0, 1, 0))
 
     def test_late_insert_failure_rolls_back_both_journals(self):
         self.record()
@@ -310,4 +533,3 @@ class PublisherReplyTests(unittest.TestCase):
         with self.assertRaises(GatewayUnknown):
             self.call("reply_result", **self.query)
         self.assertEqual(self.counts(), (1, 1, 0, 1, 1))
-

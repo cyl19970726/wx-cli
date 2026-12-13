@@ -11,7 +11,8 @@ import sys
 import unittest
 
 from scripts import test_application_integration as app_fixture
-from scripts.test_local_channel import TABLE
+from scripts.test_local_channel import GROUP, TABLE
+from scripts.test_multi_conversation import PRIVATE
 from wx_agent.gateway_client import GatewayClient, GatewayRejected
 
 
@@ -210,6 +211,105 @@ class GatewayIntegrationTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(GatewayRejected) as raised:
                 client.request("inbox_status", dict(bad, conversation_id=cid))
             self.assertEqual(raised.exception.code, "invalid_params")
+
+    def add_event(self, app, talker, server_id):
+        cid = self.fixture.cids[app]
+        state = self.fixture.clients[app].conversations[cid]["state_dir"]
+        event = {"sort_seq": server_id - 800, "server_id": server_id, "msg_type": 1, "sub_type": 0,
+                 "sender": "synthetic_member", "talker": talker, "create_time": 1700000000 + server_id,
+                 "content": {"Text": "Synthetic question"}, "status": 0}
+        with sqlite3.connect(state / "channel.sqlite3") as db:
+            db.execute("UPDATE channel_binding SET self_wxid='synthetic_self'")
+            db.execute("INSERT INTO channel_events(kind,server_id,message_json) VALUES('message_observed',?,?)",
+                       (server_id, json.dumps(event)))
+        self.fixture.cli("coordinator", self.fixture.ui, "inbox", "reconcile", "--conversation-id", cid)
+        return cid
+
+    def test_new_gateway_with_a_cli_built_before_paging(self):
+        # Upgrade the Rust CLI first. Until then the gateway reads the old,
+        # unpaged transport listing; explicit paging is refused as unavailable.
+        cid = self.add_event("app_a", GROUP, 900)
+        old = self.root / "pre-paging-wx-cli"
+        wrapper = str(self.fixture.wrapper)
+        old.write_text("#!" + sys.executable + "\n"
+                       "import os, sys\n"
+                       "args = sys.argv[1:]\n"
+                       "new = {'--active-turns', '--limit', '--after-delivery-id'}\n"
+                       "if 'inbox' in args and args[args.index('inbox') + 1:][:1] == ['status'] and new & set(args):\n"
+                       "    sys.stderr.write('error: unexpected argument\\n')\n"
+                       "    sys.exit(2)\n"
+                       f"os.execv({wrapper!r}, [{wrapper!r}, *args])\n")
+        old.chmod(0o700)
+        config_path = self.root / "app_a" / "application.json"
+        config = json.loads(config_path.read_text())
+        config["wx_cli"] = str(old)
+        config_path.write_text(json.dumps(config))
+        config_path.chmod(0o600)
+        client = self.clients["app_a"]
+        claim = client.request("inbox_claim", {"conversation_id": cid})
+        client.request("reserve_turn", {"conversation_id": cid, "delivery_id": claim["delivery_id"],
+                                        "token": claim["token"]})
+        active = client.request("transport_status", {"conversation_id": cid})["deliveries"]
+        self.assertEqual([(row["delivery_id"], row["turn_state"], row["transport_token"]) for row in active],
+                         [(claim["delivery_id"], "reserved", claim["token"])])
+        self.assertEqual(len(client.request("inbox_status", {"conversation_id": cid})["deliveries"]), 1)
+        with self.assertRaises(GatewayRejected) as raised:
+            client.request("inbox_status", {"conversation_id": cid, "limit": 10})
+        self.assertEqual(raised.exception.code, "backend_unavailable")
+
+    def test_live_work_from_state_written_before_publisher_tables(self):
+        # main's coordinator schema is this one without the publisher reply
+        # tables: open() differs only by that ensure_schema call, and handoff
+        # tables are created on first use. Leave a live claim, a reserved turn
+        # and a queued send, then drop the new objects as main never had them.
+        db_path = self.fixture.ui / "coordinator.sqlite3"
+        group = self.add_event("app_a", GROUP, 900)
+        private = self.add_event("app_b", PRIVATE, 901)
+        a, b = self.clients["app_a"], self.clients["app_b"]
+        live = b.request("inbox_claim", {"conversation_id": private})
+        turn = a.request("inbox_claim", {"conversation_id": group})
+        a_lease = {"conversation_id": group, "delivery_id": turn["delivery_id"], "token": turn["token"]}
+        a.request("reserve_turn", a_lease)
+        sent = a.request("send_text", {"conversation_id": group, "request_id": "notice-restart", "text": "synthetic"})
+        self.assertEqual(sent["status"], "pending")
+        tables = ("publisher_reply_claim", "publisher_reply_creation")
+        with sqlite3.connect(db_path) as db:
+            for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name IN (?,?)",
+                                      tables).fetchall():
+                db.execute(f"DROP TRIGGER {name}")
+            for table in tables:
+                db.execute(f"DROP TABLE {table}")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM sqlite_master WHERE tbl_name IN (?,?)", tables)
+                             .fetchone()[0], 0)
+            before = db.execute("SELECT id,status,turn_state,token,transport_token FROM delivery ORDER BY id").fetchall()
+        # A read-only command needs none of them; the next writable open adds
+        # empty tables and changes no existing row.
+        self.fixture.cli("coordinator", self.fixture.ui, "status")
+        self.fixture.cli("coordinator", self.fixture.ui, "inbox", "reconcile", "--conversation-id", group)
+        with sqlite3.connect(db_path) as db:
+            self.assertEqual([db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables], [0, 0])
+            self.assertEqual(db.execute("SELECT id,status,turn_state,token,transport_token FROM delivery "
+                                        "ORDER BY id").fetchall(), before)
+        # The live claim is re-read with its token and runs to a decision.
+        again = b.request("inbox_claim", {"conversation_id": private})
+        self.assertEqual((again["delivery_id"], again["token"]), (live["delivery_id"], live["token"]))
+        b_lease = {"conversation_id": private, "delivery_id": live["delivery_id"], "token": live["token"]}
+        b.request("reserve_turn", b_lease)
+        b.request("complete", dict(b_lease, decision="skip", reason="Synthetic restart"))
+        b.request("finish_turn", dict(b_lease, status="interrupted"))
+        # The reserved turn is still found, recorded and finished.
+        active = a.request("transport_status", {"conversation_id": group})["deliveries"]
+        self.assertEqual([(row["delivery_id"], row["turn_state"]) for row in active],
+                         [(turn["delivery_id"], "reserved")])
+        a.request("record_turn", dict(a_lease, turn_id="native-restart"))
+        a.request("complete", dict(a_lease, decision="skip", reason="Synthetic restart"))
+        self.assertEqual(a.request("finish_turn", dict(a_lease, status="completed"))["turn_state"], "completed")
+        # The queued send keeps its original intent and dispatch.
+        self.fixture.cli("coordinator", self.fixture.ui, "dispatch", "resume")
+        claim = self.fixture.cli("coordinator", self.fixture.ui, "dispatch", "claim", "--worker", "synthetic")
+        self.assertEqual((claim["status"], claim["request_id"]), ("claimed", "app_a.notice-restart"))
+        with sqlite3.connect(db_path) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM publisher_reply_claim").fetchone()[0], 0)
 
 
 class ReceiptIntegrationTests(unittest.TestCase):

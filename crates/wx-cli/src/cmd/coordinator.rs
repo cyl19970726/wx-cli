@@ -1101,10 +1101,22 @@ fn dispatch_claim(root: &Path, worker: &str, lease: i64) -> Result<Value, Box<dy
             json!({"status":"blocked","dispatch_id":id,"reason":"expired_requires_owner_review"}),
         );
     }
-    if operation == "send"
-        && (!intent(&b, &request)?.ready_for(&b)
-            || observed::check_dispatch(&tx, &b, &conversation, &request).is_err())
-    {
+    let pinned = if operation == "send" {
+        observed::check_dispatch(&tx, &b, &conversation, &request)
+    } else {
+        Ok(())
+    };
+    if let Err(e) = &pinned {
+        // A channel or outbox write in progress is not a changed intent.
+        // Leave the send queued and let the worker try again later.
+        if e.is::<receipt::JournalBusy>() {
+            tx.commit()?;
+            return Ok(
+                json!({"status":"busy","dispatch_id":id,"reason":"journal_write_in_progress"}),
+            );
+        }
+    }
+    if operation == "send" && (!intent(&b, &request)?.ready_for(&b) || pinned.is_err()) {
         tx.execute("UPDATE dispatch SET status='blocked',result='outbox_state_changed',updated_at=?2 WHERE id=?1",params![id,now()])?;
         tx.commit()?;
         return Ok(json!({"status":"blocked","dispatch_id":id,"reason":"outbox_state_changed"}));
@@ -3483,7 +3495,8 @@ fn inbox_claim_for_session(
     let Some((delivery, start, end, status, until)) = row else {
         return Ok(json!({"status":"empty"}));
     };
-    let token = if status == "claimed" && until.unwrap_or(0) > now() && session.is_some() {
+    let reread = status == "claimed" && until.unwrap_or(0) > now() && session.is_some();
+    let token = if reread {
         tx.query_row("SELECT token FROM delivery WHERE id=?1", [delivery], |r| {
             r.get::<_, String>(0)
         })?
@@ -3494,17 +3507,9 @@ fn inbox_claim_for_session(
         token
     };
     if let Some((publisher, thread)) = reply {
-        observed::pin_claim(
-            &tx,
-            &b,
-            delivery,
-            status == "pending",
-            publisher,
-            thread,
-            &token,
-        )?;
-    } else if observed::has_claim(&tx, delivery)? {
-        return Err(invalid("original publisher required"));
+        observed::pin_claim(&tx, &b, delivery, !reread, publisher, thread, &token)?;
+    } else {
+        observed::legacy_claim(&tx, delivery, !reread, &token)?;
     }
     tx.commit()?;
     let refs = attachment_refs(&db, delivery)?;
@@ -3586,11 +3591,8 @@ fn inbox_complete_mode(
     // A created reply cannot be consumed by the old queued-intent or plugin paths.
     let _proof = if let Some(scope) = creation {
         Some(scope.verify_completion(root, &tx, &b, Some(token))?)
-    } else if observed::has_creation(&tx, id)?
-        || (request.is_some() && observed::has_claim(&tx, id)?)
-    {
-        return Err(invalid("original creation proof required"));
     } else {
+        observed::check_decision(&tx, id, token, request.is_some())?;
         None
     };
     if let Some(rid) = request {
@@ -3821,7 +3823,7 @@ fn turn_finish(
     if saved != token {
         return Err(invalid("turn reservation fence changed"));
     }
-    let _proof = observed::finish_proof(root, &tx, id, end)?;
+    observed::finish_proof(&tx, id, token, end)?;
     if state.as_deref() == Some(end.as_str()) {
         return Ok(json!({"delivery_id":id,"turn_state":end.as_str()}));
     }

@@ -98,4 +98,3 @@ def preflight(client, cid):
         conv.prepare_driver(settings, entry)
         conv._managed_fence(settings, entry, grant["owner"], grant["expected_epoch"], root)
         yield
-

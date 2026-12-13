@@ -262,6 +262,28 @@ class GatewayTests(unittest.TestCase):
         result = self.gateway.handle(self.envelope("transport_status", {"conversation_id": CID}))
         self.assertEqual(result["error"]["code"], "backend_unavailable")
 
+    def test_transport_status_falls_back_to_a_cli_built_before_paging(self):
+        self.transport_rows = []
+        co = self.gateway._co
+        def old_cli(client, *parts, data=None):
+            if parts[:2] == ("inbox", "status") and "--active-turns" in parts:
+                raise gateway.GatewayError("backend_unavailable")
+            return co(client, *parts, data=data)
+        self.gateway._co = old_cli
+        result = self.gateway.handle(self.envelope("transport_status", {"conversation_id": CID}))
+        self.assertEqual(result["result"], {"conversation_id": CID, "deliveries": []})
+        status_calls = [parts for parts, _ in self.calls if parts[:2] == ("inbox", "status")]
+        self.assertEqual(status_calls[-1], ("inbox", "status", "--conversation-id", CID))
+        # A paged answer to the unpaged call is never taken as the whole list.
+        def paged_twice(client, *parts, data=None):
+            if parts[:2] == ("inbox", "status") and "--active-turns" in parts:
+                raise gateway.GatewayError("backend_unavailable")
+            value = co(client, *parts, data=data)
+            return dict(value, has_more=False) if parts[:2] == ("inbox", "status") else value
+        self.gateway._co = paged_twice
+        result = self.gateway.handle(self.envelope("transport_status", {"conversation_id": CID}))
+        self.assertEqual(result["error"]["code"], "backend_unavailable")
+
     def test_claim_uses_pinned_epoch_and_strips_internal_path(self):
         result = self.gateway.handle(self.envelope("inbox_claim", {"conversation_id": CID}))
         self.assertTrue(result["ok"], result)

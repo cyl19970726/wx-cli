@@ -18,6 +18,8 @@
 
 分页只读，不领取，也不确认处理。两页之间记录可能变化，需要一致结论时以 `inbox_show` 和 `transport_status` 为准。`transport_status` 只读一页处于 reserved 或 recorded 的 turn，不随历史长度增长；超过一页时返回 `backend_unavailable`。
 
+升级顺序：先换 Rust `wx-cli`，再换网关和客户端。新 CLI 配旧网关时行为不变。新网关遇到尚不支持分页的旧 CLI 时，`transport_status` 退回旧的不分页读取，仍受 1 MiB 响应上限约束；显式分页的 `inbox_status` 返回 `backend_unavailable`。这只是过渡状态，不要长期混用。
+
 `inbox_claim` 只有三种结果。`claimed` 才带 delivery、token（48 位十六进制）和冻结范围。`empty` 表示当前没有可领取的 delivery。`session_busy` 表示该固定 Session 正在处理另一会话的 turn 或有效领取。后两种都是“未领取”：没有 token，宿主没有写入，稍后可再次调用。
 
 ## 其他项目从哪里接入
@@ -125,8 +127,9 @@ wx-agent-gateway-client --config /ABS/private/app-client.json receipt --params-s
 | `attempt_recorded` 或 `indeterminate` | 已有尝试，结果未确定。停止重发，按原记录查明结果。 |
 | `ui_observed` | 本机已观察到出站。需要独立证据才能向业务方报告收件。 |
 | `recipient_confirmed` | 原记录已有收件确认。业务事项是否解决仍需另查。 |
+| `failed`，第 1 次 | 第一次尝试明确失败，派发已阻塞待宿主复核，不会自动重试。不要用同一 key 重发。 |
 
-派发已撤销、被阻塞、仍由执行器持有，或与发件记录冲突时，回查会拒绝提供结论。查询本身不读取外部凭证文件。未命中、绑定过期、权限不符、历史记录不完整、图片或结果未知时，均不得据此重发。原有 `result` 保留原应用的历史查询语义，交还后仍可能读到自己发布的记录。它与此处的只读范围不同。不要自动切换接口或改用[本地原经办入口](MANAGED_CONVERSATIONS.md#本机原经办核对一笔文字请求)。
+派发已撤销、因其他原因被阻塞、仍由执行器持有，或与发件记录冲突时，回查会拒绝提供结论。查询本身不读取外部凭证文件。未命中、绑定过期、权限不符、历史记录不完整、图片或结果未知时，均不得据此重发。原有 `result` 保留原应用的历史查询语义，交还后仍可能读到自己发布的记录。它与此处的只读范围不同。不要自动切换接口或改用[本地原经办入口](MANAGED_CONVERSATIONS.md#本机原经办核对一笔文字请求)。
 
 ## 微信宿主持续运行发送执行器
 
@@ -146,7 +149,7 @@ wx-agent dispatch --config /ABS/private/conversations.json run --seconds 3600
 
 ## 按原 delivery 创建一次回复
 
-适用于独立应用明确决定回复一条新 delivery 的场景。默认关闭。宿主须同步升级 Rust coordinator、网关和客户端，并确认同一群只有一个负责回复的应用。每个参与群都要预先绑定长期 Session。不要用此入口接管旧的领取记录、补发历史消息或自动回复所有群消息。
+适用于独立应用明确决定回复一条新 delivery 的场景。默认关闭。宿主须先升级 Rust coordinator，再升级网关和客户端，并确认同一群只有一个负责回复的应用。每个参与群都要预先绑定长期 Session。不要用此入口接管旧的领取记录、补发历史消息或自动回复所有群消息。
 
 ### 启用条件
 
@@ -157,7 +160,7 @@ wx-agent dispatch --config /ABS/private/conversations.json run --seconds 3600
 
 ### 请求和恢复
 
-1. 按顺序调用 `inbox_claim`、`reserve_turn`、`record_turn`。宿主仅在首次领取从未处理过的 pending delivery 时记录原应用、会话和令牌摘要。新建只接受该应用已记录的原 turn。领取已经过期、已换代或历史记录有歧义时停止处理，交宿主复核。
+1. 按顺序调用 `inbox_claim`、`reserve_turn`、`record_turn`。每次签发新令牌的领取都记录一代不可变的领取记录：原应用、会话、线程、owner、epoch 和令牌摘要。新建只接受持有当前令牌、且已记录原 turn 的那一代；创建证明绑定这一代。领取过期、owner 用 `inbox resume` 放回、接管与交还、`configure` 或换代后结束 turn 使 delivery 回到可领取状态时，原应用再次领取即成为新的一代，未参与的调用方也可以领取；旧代令牌不能再新建、派发或关联。一个 delivery 一生只有一次创建，之后任何一代再创建都只得到 `already_created` 或 `creation_conflict`。
 2. 在应用自己的持久业务记录中**先冻结**应用、群、owner、epoch、Session、线程、delivery、原 turn、回复决定、原键、`creation_id` 和 `text_sha256`，再发一次创建请求。每个决定只生成一次 `secrets.token_hex(16)`。摘要按发送文字精确 UTF-8 字节计算 `hashlib.sha256(text.encode("utf-8")).hexdigest()`，保留空格和内部换行。不得修剪、规范化或在进程重启时生成新标识。
 3. 三个 RPC 共用下列合成参数，实际调用使用各自的原值。请求中的本地键严格为 `reply-{conversation_id}-{delivery_id}`。传递应用前缀、路由、路径或其他多余字段都会被拒绝。
 
@@ -187,8 +190,8 @@ wx-agent dispatch --config /ABS/private/conversations.json run --seconds 3600
 | `creation_conflict` | `create_reply_once`、`reply_result` | 该 delivery 已有不同的创建，或其规范键已被旧入口或其他应用占用。停止并交宿主复核，不得换键或改 `creation_id`。 |
 | `not_found` | `reply_result` | 该 delivery 还没有任何创建，规范键也未被占用。创建是单一事务，所以此前未知的创建没有提交。可用完全相同的冻结参数再调用一次 `create_reply_once`；并发或重复调用只会得到 `already_created`。 |
 
-4. 创建后或进程重启时只用原参数查 `reply_result`。处于 `managed_queued/0` 或 `attempt_recorded/1` 时等待原记录变化。只有 `ui_observed/1` 或 `recipient_confirmed/1` 能关联。前者仅证明本机观察到出站。失败、结果不明、活跃写入、权限变化或任一身份和摘要不符都要暂停复核。网络超时和 `result_unknown` 不允许换键；只有 `reply_result` 明确返回 `not_found` 后，才可按上表用原参数再创建。
-5. 先确认 `inbox_show` 已为 `replied`，关联完整原键，再从 `transport_status` 核对同一条 `recorded` turn 和原 `transport_token`，调用 `finish_turn(status="completed")`。完成关联时领取令牌清空，transport 令牌仍供收尾使用。若关联响应丢失，先读原决定，禁止再次盲写。若已是 `replied/completed`，核对已无活跃 transport 即可。创建后禁止用失败或中断提前结束。
+4. 创建后或进程重启时只用原参数查 `reply_result`。处于 `managed_queued/0` 或 `attempt_recorded/1` 时等待原记录变化。只有 `ui_observed/1` 或 `recipient_confirmed/1` 能关联。前者仅证明本机观察到出站。`failed/1` 表示第一次尝试明确失败，宿主已阻塞该派发，永不重试：用 `finish_turn(status="failed")` 释放 Session，再用 `complete` 登记 `skip`、`defer` 或 `draft`，不要再创建。派发在任何尝试之前被宿主阻塞时，`reply_result` 仍为 `result_unknown`，交宿主复核；复核后同样可以 `failed` 结束并登记非回复决定，此后该回复不会再发送。结果不明、活跃写入、权限变化或任一身份和摘要不符都要暂停复核。网络超时和 `result_unknown` 不允许换键；只有 `reply_result` 明确返回 `not_found` 后，才可按上表用原参数再创建。
+5. 先确认 `inbox_show` 已为 `replied`，关联完整原键，再从 `transport_status` 核对同一条 `recorded` turn 和原 `transport_token`，调用 `finish_turn(status="completed")`。完成关联时领取令牌清空，transport 令牌仍供收尾使用。若关联响应丢失，先读原决定，禁止再次盲写。若已是 `replied/completed`，核对已无活跃 transport 即可。创建后只有派发已经停止（第一次尝试明确失败，或尚未尝试即被阻塞）时才能以 `failed` 或 `interrupted` 结束，结束即让该回复永不发送；派发仍在排队、执行或结果未知时会被拒绝。与旧路径一致，owner 代次变化后原应用仍可找到并结束自己的这一 turn；未关联的领取随后回到当前 owner 和代次，可按第 1 步重新领取。
 
 ### 存储约束和验证
 

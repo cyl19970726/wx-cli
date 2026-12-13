@@ -140,6 +140,26 @@ class Gateway:
                                 "complete-observed-reply", *observed_reply.OPERATIONS.values()}
                                else "backend_unavailable") from exc
 
+    def _active_turns(self, client, cid):
+        # Only rows with a reserved or recorded turn, in one bounded page, so a
+        # long delivery history cannot exceed the response cap.
+        try:
+            value = self._co(client, "inbox", "status", "--conversation-id", cid, "--active-turns",
+                             "--limit", STATUS_PAGE_MAX)
+        except GatewayError:
+            # A wx-cli built before paging rejects these flags. Read the old
+            # unpaged form; the response cap still bounds it. Upgrade the Rust
+            # CLI first so this fallback is only a transition step.
+            value = self._co(client, "inbox", "status", "--conversation-id", cid)
+            if (value.get("conversation_id") != cid or not isinstance(value.get("deliveries"), list)
+                    or "has_more" in value):
+                raise GatewayError("backend_unavailable")
+            return value
+        if (value.get("conversation_id") != cid or not isinstance(value.get("deliveries"), list)
+                or value.get("has_more") is not False):
+            raise GatewayError("backend_unavailable")
+        return value
+
     @staticmethod
     def _channel(client, state, after, limit):
         argv = [str(client.wx_cli), "channel", "--state-dir", str(state), "events",
@@ -175,18 +195,27 @@ class Gateway:
             raise GatewayError("binding_changed")
         return binding
 
-    def _require_reply_pin(self, client, cid, pin, binding, shown):
+    def _require_reply_pin(self, client, cid, pin, binding, shown, transport=False):
         if "_reply_pin" not in shown:
             return
         grant = self.applications[client.application_id]
         entry = client.conversations[cid]
-        expected = {"publisher": client.application_id, "owner": entry["owner"],
-                    "epoch": entry["expected_epoch"], "thread_id": pin["thread_id"],
+        # A turn may outlive its claim epoch, as on the legacy path. Recording
+        # or finishing it is not an effect, so it pins only this delivery's own
+        # claim generation, publisher, Session and thread. Creating and linking
+        # still require the current binding below.
+        owner, epoch = (shown.get("owner"), shown.get("epoch")) if transport else (
+            entry["owner"], entry["expected_epoch"])
+        expected = {"publisher": client.application_id, "owner": owner,
+                    "epoch": epoch, "thread_id": pin["thread_id"],
                     "session_ref": pin["session_ref"]}
         if (not observed_reply.PERMISSIONS.issubset(grant["permissions"])
                 or not pin.get("require_bound_session") or shown["_reply_pin"] != expected
-                or type(shown["_reply_pin"]["epoch"]) is not int
-                or binding["owner"] != entry["owner"] or binding["epoch"] != entry["expected_epoch"]
+                or type(shown["_reply_pin"]["epoch"]) is not int):
+            raise GatewayError("delivery_out_of_scope")
+        if transport:
+            return
+        if (binding["owner"] != entry["owner"] or binding["epoch"] != entry["expected_epoch"]
                 or binding.get("owner_session_ref") != pin["session_ref"]
                 or binding.get("control") != "active" or binding.get("reply_policy") != "authorized"
                 or type(shown.get("epoch")) is not int or shown["epoch"] != binding["epoch"]
@@ -215,7 +244,7 @@ class Gateway:
             raise GatewayError("invalid_params")
         shown = self._co(client, "inbox", "show", "--delivery-id", delivery_id,
                          "--owner", binding["owner"])
-        self._require_reply_pin(client, cid, pin, binding, shown)
+        self._require_reply_pin(client, cid, pin, binding, shown, transport=True)
         if (shown.get("delivery_id") != delivery_id or shown.get("conversation_id") != cid
                 or shown.get("channel_state_dir") != binding["channel_state_dir"]
                 or shown.get("owner") != binding["owner"]
@@ -286,20 +315,15 @@ class Gateway:
             return result
         reply_pin = ("--reply-publisher", app_id, "--reply-thread", pin["thread_id"]) if opted else ()
         if method in ("transport_status", "record_turn", "finish_turn"):
-            binding = self._binding(client, cid, pin) if opted else self._route(client, cid)
-            if opted and binding.get("reply_policy") != "authorized":
-                raise GatewayError("binding_changed")
+            # As on the legacy path, an open turn can be found, recorded and
+            # finished after the claim epoch changed. The Rust coordinator
+            # checks the publisher's own claim generation for opted grants.
+            binding = self._route(client, cid)
             grant_epoch = client.conversations[cid]["expected_epoch"]
             if grant_epoch > binding["epoch"]:
                 raise GatewayError("binding_changed")
             if method == "transport_status":
-                # Only rows with a reserved or recorded turn, in one bounded
-                # page, so a long delivery history cannot exceed the response cap.
-                value = self._co(client, "inbox", "status", "--conversation-id", cid, "--active-turns",
-                                 "--limit", STATUS_PAGE_MAX)
-                if (value.get("conversation_id") != cid or not isinstance(value.get("deliveries"), list)
-                        or value.get("has_more") is not False):
-                    raise GatewayError("backend_unavailable")
+                value = self._active_turns(client, cid)
                 candidates = [row for row in value["deliveries"] if isinstance(row, dict)
                               and row.get("turn_state") in ("reserved", "recorded")
                               and type(row.get("epoch")) is int and 0 < row["epoch"] <= grant_epoch

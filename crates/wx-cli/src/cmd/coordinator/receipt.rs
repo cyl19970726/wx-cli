@@ -54,6 +54,19 @@ fn unavailable() -> Box<dyn Error> {
     invalid("original receipt unavailable")
 }
 
+/// A managed store's rollback journal exists: a write is in progress. This
+/// refusal is temporary; a caller that can wait leaves its work queued.
+#[derive(Debug)]
+pub(super) struct JournalBusy;
+
+impl std::fmt::Display for JournalBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("managed journal write in progress")
+    }
+}
+
+impl Error for JournalBusy {}
+
 // The managed stores use rollback journals. A read-only SQLite connection
 // alone can still create WAL sidecars. Refuse WAL and incomplete files before
 // the first SQLite call, and never use immutable=1 on a changing journal.
@@ -68,10 +81,11 @@ pub(super) fn reader(dir: &Path, name: &str) -> Result<Connection> {
         .read_exact(&mut header)?;
     require(&header[..16] == b"SQLite format 3\0" && header[18..] == [1, 1])?;
     for suffix in ["-journal", "-wal", "-shm"] {
-        require(matches!(
-            fs::symlink_metadata(dir.join(format!("{name}{suffix}"))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound
-        ))?;
+        match fs::symlink_metadata(dir.join(format!("{name}{suffix}"))) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) if suffix == "-journal" => return Err(Box::new(JournalBusy)),
+            _ => return Err(unavailable()),
+        }
     }
     let db = Connection::open_with_flags(
         path,
@@ -203,6 +217,9 @@ impl Query {
                     "ui_observed" | "recipient_confirmed"
                 )
                 | ("done", Some("recipient_confirmed"), "recipient_confirmed")
+                // A definitely failed first attempt. Completion blocks the
+                // dispatch for owner review; it is never retried.
+                | ("blocked", Some("failed_requires_review"), "failed")
         ))
     }
 
@@ -432,6 +449,8 @@ mod tests {
                 "status='blocked',result='expired_requires_owner_review'",
                 false,
             ),
+            // Only a definitely failed first attempt maps from this pair.
+            ("status='blocked',result='failed_requires_review'", false),
             ("status='done',result='ui_observed'", false),
             ("status='claimed',result=NULL", false),
             ("status='unknown',result='indeterminate'", false),
@@ -547,6 +566,57 @@ mod tests {
             assert!(q.read(&root, app()).is_err());
             assert_eq!(fs::read_to_string(&marker).unwrap(), contents);
         }
+    }
+
+    #[test]
+    fn a_definitely_failed_first_attempt_reads_as_failed_once_blocked() {
+        let (_temp, root, q, b) = setup();
+        let db = Connection::open(b.state.join("outgoing.sqlite3")).unwrap();
+        let dispatch = Connection::open(root.join(DB_NAME)).unwrap();
+        coordinator::enqueue(&root, "conversation", REQUEST, 1, false).unwrap();
+        db.execute_batch("BEGIN; UPDATE managed_control SET gate=1;
+            UPDATE outgoing_intent SET attempt_number=1,status='attempt_recorded' WHERE request_id='example.note';
+            INSERT INTO outgoing_attempt(request_id,attempt_number,status,claimed_at) VALUES('example.note',1,'attempt_recorded',1);
+            UPDATE managed_control SET gate=0; COMMIT;").unwrap();
+        outgoing::record_result(
+            &b.state,
+            REQUEST,
+            1,
+            outgoing::AttemptResult::Failed,
+            "test evidence",
+        )
+        .unwrap();
+        for (change, allowed) in [
+            ("status='unknown',result='attempt_recorded'", false),
+            ("status='blocked',result='outbox_state_changed'", false),
+            ("status='blocked',result='failed_requires_review'", true),
+        ] {
+            dispatch
+                .execute(&format!("UPDATE dispatch SET {change}"), [])
+                .unwrap();
+            let read = q.read(&root, app());
+            assert_eq!(read.is_ok(), allowed, "{change}");
+            if allowed {
+                assert_eq!(read.unwrap(), json!({"status":"failed","attempt_number":1}));
+            }
+        }
+    }
+
+    #[test]
+    fn a_rollback_journal_is_a_temporary_refusal() {
+        let (_temp, _root, _q, b) = setup();
+        let name = "outgoing.sqlite3";
+        let journal = b.state.join(format!("{name}-journal"));
+        fs::write(&journal, b"").unwrap();
+        assert!(reader(&b.state, name).unwrap_err().is::<JournalBusy>());
+        fs::remove_file(&journal).unwrap();
+        let wal = b.state.join(format!("{name}-wal"));
+        fs::write(&wal, b"").unwrap();
+        let refused = reader(&b.state, name).unwrap_err();
+        assert!(!refused.is::<JournalBusy>());
+        assert_eq!(refused.to_string(), "original receipt unavailable");
+        fs::remove_file(&wal).unwrap();
+        assert!(reader(&b.state, name).is_ok());
     }
 
     #[test]

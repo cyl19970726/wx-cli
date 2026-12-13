@@ -49,7 +49,7 @@ defer/draft 保存为持续待办。处理游标前进不删除它们；`inbox s
 
 `inbox events --delivery-id … --owner …` 对已冻结范围分页，只读本地日志，不再次采集微信源，也不确认处理。受管 Session 可只拥有自己的 channel/协调器写入范围，直接用此入口读取通知中的源事件。
 
-Rust 的 `wx-cli coordinator --state-dir … inbox status --conversation-id …` 不带分页参数时仍列出全部 delivery。历史较长时改用有界形式：`--after-delivery-id N`（不含 N，默认 0）、`--limit 1..200`（默认 50），可再加 `--active-turns` 只列 reserved/recorded 的 turn。任一参数都会选择分页形式，按 ID 升序返回一页，并附 `has_more` 和 `next_after_delivery_id`。单页另有约 256 KiB 的序列化上限，行数可能少于 limit。网关的 `inbox_status` 与 `transport_status` 使用同一形式，见[应用接入](APPLICATION_CLIENT.md#收件列表分页与领取结果)。
+Rust 的 `wx-cli coordinator --state-dir … inbox status --conversation-id …` 不带分页参数时仍列出全部 delivery。历史较长时改用有界形式：`--after-delivery-id N`（不含 N，默认 0）、`--limit 1..200`（默认 50），可再加 `--active-turns` 只列 reserved/recorded 的 turn。任一参数都会选择分页形式，按 ID 升序返回一页，并附 `has_more` 和 `next_after_delivery_id`。单页另有约 256 KiB 的序列化上限，行数可能少于 limit。网关的 `inbox_status` 与 `transport_status` 使用同一形式，见[应用接入](APPLICATION_CLIENT.md#收件列表分页与领取结果)。升级时先换 Rust CLI，再换网关。
 
 ## 文字和图片共享队列
 
@@ -68,7 +68,7 @@ wx-agent dispatch --config /ABS/private/conversations.json run --once
 
 同一 macOS 桌面的配置共用原 `ui_dir`，即唯一协调器根目录。`executor.lock` 排除多个执行循环；Rust 在原 `sender.lock` 内核验领取、旧 helper、窗口和权限，然后才持久记录 attempt。锁传递给 driver，避免重复自锁；父进程退出后 driver 仍持有相同锁。原 helper 未解决标记继续阻止下一次 GUI 操作。正文、图片、目标与 attempt 均在原 Rust outbox；协调器只保存引用与调度信息。
 
-多个会话可以同时提交意图；执行器逐项领取，用该项 channel 的 driver 切到对应目标，核对精确标题、群/私聊类型及草稿后提交，完成本地出站核验再释放桌面。执行期间第二个执行器返回 busy，其他会话仍可读取。队列不依赖默认 selected_id，也不在上一个发送的剪贴板、准备或提交阶段切换会话。
+多个会话可以同时提交意图；执行器逐项领取，用该项 channel 的 driver 切到对应目标，核对精确标题、群/私聊类型及草稿后提交，完成本地出站核验再释放桌面。执行期间第二个执行器返回 busy，其他会话仍可读取。按原 delivery 创建的回复在领取派发时只读复核 channel 与 outbox；任一库正有写入（存在回滚日志）时 `dispatch claim` 返回 `busy`，派发保持排队，稍后重试，不会被标为 `outbox_state_changed`。队列不依赖默认 selected_id，也不在上一个发送的剪贴板、准备或提交阶段切换会话。
 
 切换会话时，系统输入法提示可能改变空输入框的外观。私有 sender 配置可在 `empty_composer_reference` 之外提供至多两个 `empty_composer_alternates`，格式同为 `{path, sha256}`。每一张都必须是已人工确认无草稿的完整输入区截图，位于私有 UI 目录，尺寸、权限和摘要独立校验。接受其中一张完整像素匹配；不屏蔽提示区域或容忍其他文字/图片。原生准备与提交必须使用同一套参考图，恢复原尝试也必须保留它已使用的参考集合。
 
@@ -98,7 +98,7 @@ wx-cli coordinator --state-dir /ABS/private/ui owner-receipt \
 
 命令仅核对一个仍属于当前经办和代次的请求，返回 `status`、`attempt_number`。参数用于匹配原记录，本地操作系统和私有目录权限限定谁能访问。该命令不提供远程授权，不接受应用发布的记录，也不通过应用网关暴露。原申请有发布应用时请用[应用回查](APPLICATION_CLIENT.md#只核对当前会话的一笔文字请求)。
 
-发件意图可能早于派发登记。若尚无派发记录，只有完整且未尝试的原意图能返回 `managed_queued`，这无法保证将来会执行。撤销、阻塞、执行器仍持有派发或两边记录冲突时，查询拒绝给出结论。没有读到、缺少原身份、换班、未知或报错时保留原记录，交维护者核对。在途、失败和未知均不能直接重发。看到 `ui_observed` 只能说明本机已观察到出站。此查询不修复记录、发起桌面操作、推进游标或签收。
+发件意图可能早于派发登记。若尚无派发记录，只有完整且未尝试的原意图能返回 `managed_queued`，这无法保证将来会执行。第一次尝试明确失败、派发因此阻塞待复核时返回 `failed`、第 1 次。撤销、其他阻塞、执行器仍持有派发或两边记录冲突时，查询拒绝给出结论。没有读到、缺少原身份、换班、未知或报错时保留原记录，交维护者核对。在途、失败和未知均不能直接重发。看到 `ui_observed` 只能说明本机已观察到出站。此查询不修复记录、发起桌面操作、推进游标或签收。
 
 ### 已提交文字的后续源记录对账
 
