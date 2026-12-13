@@ -17,6 +17,9 @@ use sha2::{Digest, Sha256};
 
 use super::channel::load_binding;
 
+mod observed;
+mod receipt;
+
 const DB_NAME: &str = "coordinator.sqlite3";
 type DispatchClaimRow = (String, String, String, String, i64, String, Option<i64>);
 type DeliveryCompletionRow = (String, String, i64, String, Option<i64>, Option<String>);
@@ -59,6 +62,8 @@ type TurnRecordRow = (
     Option<String>,
     Option<String>,
 );
+pub(super) mod handoff;
+
 struct DecisionInput<'a> {
     decision: Decision,
     request: Option<&'a str>,
@@ -141,6 +146,8 @@ pub enum CoordinatorAction {
         #[arg(long, value_enum, default_value_t=ReplyPolicy::Observe)]
         reply_policy: ReplyPolicy,
     },
+    /// Check or exchange a quiescent group owner under a private, exact grant.
+    Handoff(handoff::Handoff),
     Takeover {
         #[arg(long)]
         conversation_id: String,
@@ -172,6 +179,24 @@ pub enum CoordinatorAction {
     ReconcileOutbox {
         #[arg(long)]
         conversation_id: String,
+    },
+    /// Read one publisher's original text result under its current pinned Session.
+    Receipt {
+        #[command(flatten)]
+        query: receipt::Query,
+        #[arg(long)]
+        session_ref: String,
+        #[arg(long)]
+        publisher: String,
+    },
+    /// Trusted local operator only. Read one non-publisher managed text result.
+    OwnerReceipt {
+        #[command(flatten)]
+        query: receipt::Query,
+        #[arg(long)]
+        channel_id: String,
+        #[arg(long)]
+        session_id: String,
     },
     Dispatch {
         #[command(subcommand)]
@@ -337,7 +362,18 @@ pub enum InboxAction {
         /// Pin the intended notification Session before taking its shared slot.
         #[arg(long)]
         session_ref: Option<String>,
+        /// Opt in on a fresh claim. Never adopt a legacy claim retroactively.
+        #[arg(long, requires = "reply_thread")]
+        reply_publisher: Option<String>,
+        #[arg(long, requires = "reply_publisher")]
+        reply_thread: Option<String>,
     },
+    /// Atomically create a delivery-bound text intent and dispatch from JSON stdin.
+    CreateReplyOnce,
+    /// Read only this creation's authenticated result from JSON stdin.
+    ReplyResult,
+    /// Link a positively observed created reply, using JSON stdin.
+    LinkCreatedReply,
     Complete {
         #[arg(long)]
         delivery_id: i64,
@@ -376,6 +412,8 @@ pub enum InboxAction {
         token: String,
         #[arg(long)]
         session_ref: String,
+        #[command(flatten)]
+        reply: observed::Transport,
     },
     RecordTurn {
         #[arg(long)]
@@ -386,6 +424,8 @@ pub enum InboxAction {
         thread_id: String,
         #[arg(long)]
         turn_id: String,
+        #[command(flatten)]
+        reply: observed::Transport,
     },
     FinishTurn {
         #[arg(long)]
@@ -394,6 +434,8 @@ pub enum InboxAction {
         token: String,
         #[arg(long, value_enum)]
         status: TurnEnd,
+        #[command(flatten)]
+        reply: observed::Transport,
     },
     Show {
         #[arg(long)]
@@ -433,11 +475,40 @@ pub enum InboxAction {
         #[arg(long)]
         approver: String,
     },
+    /// Without paging flags, list every delivery (original, unbounded form).
     Status {
         #[arg(long)]
         conversation_id: String,
+        #[command(flatten)]
+        page: StatusPage,
     },
 }
+
+/// Bounded `inbox status`: any of these flags selects one page of deliveries,
+/// oldest first. The unbounded form stays unchanged for existing callers.
+#[derive(Debug, Default, clap::Args)]
+pub struct StatusPage {
+    /// Return only deliveries whose ID is greater than this (default 0).
+    #[arg(long)]
+    after_delivery_id: Option<i64>,
+    /// Return at most this many deliveries, 1..=200 (default 50).
+    #[arg(long)]
+    limit: Option<i64>,
+    /// Return only deliveries whose Session turn is reserved or recorded.
+    #[arg(long)]
+    active_turns: bool,
+}
+
+impl StatusPage {
+    fn selected(&self) -> bool {
+        self.after_delivery_id.is_some() || self.limit.is_some() || self.active_turns
+    }
+}
+
+const STATUS_PAGE_MAX: i64 = 200;
+const STATUS_PAGE_DEFAULT: i64 = 50;
+// Keep one page well under the 1 MiB gateway and client response caps.
+const STATUS_PAGE_BYTES: usize = 256 * 1024;
 
 fn invalid(message: impl Into<String>) -> Box<dyn Error> {
     io::Error::new(io::ErrorKind::InvalidInput, message.into()).into()
@@ -588,6 +659,7 @@ fn open(root: &Path, create: bool) -> Result<Connection, Box<dyn Error>> {
             db.execute_batch("ALTER TABLE binding ADD COLUMN session_ref TEXT;")?;
         }
         super::shared_session_scope::ensure_schema(&db)?;
+        observed::ensure_schema(&db)?;
     }
     Ok(db)
 }
@@ -893,6 +965,9 @@ fn enqueue(
     if !focus && b.reply_policy != "authorized" {
         return Err(invalid("reply policy does not authorize dispatch"));
     }
+    if !focus && observed::pinned_delivery(&tx, id, request)?.is_some() {
+        return Err(invalid("publisher reply requires original atomic dispatch"));
+    }
     if !focus && !intent(&b, request)?.ready_for(&b) {
         return Err(invalid(
             "outbox intent is not an unattempted managed intent",
@@ -948,6 +1023,10 @@ fn reconcile_outbox(root: &Path, id: &str) -> Result<Value, Box<dyn Error>> {
             params![id, request],
             |r| r.get(0),
         )?;
+        if !exists && observed::pinned_delivery(&db, id, request)?.is_some() {
+            quarantined += 1;
+            continue;
+        }
         drop(db);
         if !exists && b.control == "active" && b.reply_policy == "authorized" {
             enqueue(root, id, request, b.epoch, false)?;
@@ -1022,7 +1101,10 @@ fn dispatch_claim(root: &Path, worker: &str, lease: i64) -> Result<Value, Box<dy
             json!({"status":"blocked","dispatch_id":id,"reason":"expired_requires_owner_review"}),
         );
     }
-    if operation == "send" && !intent(&b, &request)?.ready_for(&b) {
+    if operation == "send"
+        && (!intent(&b, &request)?.ready_for(&b)
+            || observed::check_dispatch(&tx, &b, &conversation, &request).is_err())
+    {
         tx.execute("UPDATE dispatch SET status='blocked',result='outbox_state_changed',updated_at=?2 WHERE id=?1",params![id,now()])?;
         tx.commit()?;
         return Ok(json!({"status":"blocked","dispatch_id":id,"reason":"outbox_state_changed"}));
@@ -1149,7 +1231,7 @@ fn validate_dispatch_in(
     if !item.ready_for(&b) {
         return Err(invalid("managed intent is no longer unattempted"));
     }
-    Ok(())
+    observed::check_dispatch(db, &b, &conversation, request)
 }
 
 fn dispatch_validate(root: &Path, id: i64, token: &str) -> Result<Value, Box<dyn Error>> {
@@ -1170,7 +1252,10 @@ fn dispatch_validate(root: &Path, id: i64, token: &str) -> Result<Value, Box<dyn
     {
         return Err(invalid("dispatch claim or control fence changed"));
     }
-    if operation == "send" && !intent(&b, &request)?.ready_for(&b) {
+    if operation == "send"
+        && (!intent(&b, &request)?.ready_for(&b)
+            || observed::check_dispatch(&db, &b, &conversation, &request).is_err())
+    {
         return Err(invalid("outbox intent changed"));
     }
     Ok(
@@ -3337,7 +3422,7 @@ fn inbox_claim(
     lease: i64,
     expected_epoch: Option<i64>,
 ) -> Result<Value, Box<dyn Error>> {
-    inbox_claim_for_session(root, id, owner, lease, expected_epoch, None)
+    inbox_claim_for_session(root, id, owner, lease, expected_epoch, None, None)
 }
 
 fn inbox_claim_for_session(
@@ -3347,6 +3432,7 @@ fn inbox_claim_for_session(
     lease: i64,
     expected_epoch: Option<i64>,
     session: Option<&str>,
+    reply: Option<(&str, &str)>,
 ) -> Result<Value, Box<dyn Error>> {
     check_id(owner)?;
     if !(30..=3600).contains(&lease) {
@@ -3361,6 +3447,9 @@ fn inbox_claim_for_session(
         || expected_epoch.is_some_and(|expected| expected != b.epoch)
     {
         return Err(invalid("owner or control state changed"));
+    }
+    if handoff::thread_pin(&tx, id, &b)?.is_some() && session != b.session_ref.as_deref() {
+        return Err(invalid("handoff requires the authorized Session"));
     }
     if let Some(session) = session {
         check_id(session)?;
@@ -3404,6 +3493,19 @@ fn inbox_claim_for_session(
             params![delivery, token, now() + lease, now(),session])?;
         token
     };
+    if let Some((publisher, thread)) = reply {
+        observed::pin_claim(
+            &tx,
+            &b,
+            delivery,
+            status == "pending",
+            publisher,
+            thread,
+            &token,
+        )?;
+    } else if observed::has_claim(&tx, delivery)? {
+        return Err(invalid("original publisher required"));
+    }
     tx.commit()?;
     let refs = attachment_refs(&db, delivery)?;
     Ok(
@@ -3417,7 +3519,7 @@ fn inbox_complete(
     token: &str,
     input: DecisionInput<'_>,
 ) -> Result<Value, Box<dyn Error>> {
-    inbox_complete_mode(root, id, token, input, None)
+    inbox_complete_mode(root, id, token, input, None, None)
 }
 
 /// Observe-only completion is intentionally distinct from the original
@@ -3428,6 +3530,7 @@ fn inbox_complete_mode(
     token: &str,
     input: DecisionInput<'_>,
     observed_publisher: Option<&str>,
+    creation: Option<&observed::Scope>,
 ) -> Result<Value, Box<dyn Error>> {
     let DecisionInput {
         decision,
@@ -3480,6 +3583,16 @@ fn inbox_complete_mode(
     {
         return Err(invalid("delivery claim expired or owner epoch changed"));
     }
+    // A created reply cannot be consumed by the old queued-intent or plugin paths.
+    let _proof = if let Some(scope) = creation {
+        Some(scope.verify_completion(root, &tx, &b, Some(token))?)
+    } else if observed::has_creation(&tx, id)?
+        || (request.is_some() && observed::has_claim(&tx, id)?)
+    {
+        return Err(invalid("original creation proof required"));
+    } else {
+        None
+    };
     if let Some(rid) = request {
         if b.reply_policy != "authorized" {
             return Err(invalid("reply policy does not authorize reply"));
@@ -3574,15 +3687,22 @@ fn inbox_show(root: &Path, id: i64, owner: &str) -> Result<Value, Box<dyn Error>
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?,r.get(4)?)),
     )?;
-    Ok(
-        json!({"delivery_id":id,"conversation_id":conversation,"cursor_start":start,"cursor_end":end,"owner":owner,"epoch":epoch,"status":status,"token":token,"transport_token":transport_token,"lease_until":until,"turn_state":turn_state,"session_ref":session_ref,"thread_id":thread_id,"turn_id":turn_id,"attachment_refs":refs,"channel_state_dir":b.state,"draft_text":saved.0,"reason":saved.1,"condition":saved.2,"due_at":saved.3,"request_id":saved.4}),
-    )
+    let mut shown = json!({"delivery_id":id,"conversation_id":conversation,"cursor_start":start,"cursor_end":end,"owner":owner,"epoch":epoch,"status":status,"token":token,"transport_token":transport_token,"lease_until":until,"turn_state":turn_state,"session_ref":session_ref,"thread_id":thread_id,"turn_id":turn_id,"attachment_refs":refs,"channel_state_dir":b.state,"draft_text":saved.0,"reason":saved.1,"condition":saved.2,"due_at":saved.3,"request_id":saved.4});
+    observed::show_pin(&db, id, &mut shown)?;
+    Ok(shown)
 }
 
-fn turn_reserve(root: &Path, id: i64, token: &str, session: &str) -> Result<Value, Box<dyn Error>> {
+fn turn_reserve(
+    root: &Path,
+    id: i64,
+    token: &str,
+    session: &str,
+    reply: Option<(&str, &str)>,
+) -> Result<Value, Box<dyn Error>> {
     check_id(session)?;
     let mut db = open(root, true)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    observed::check_transport(&tx, id, token, reply)?;
     let row:Option<TurnReserveRow>=tx.query_row(
         "SELECT conversation_id,owner,epoch,token,lease_until,turn_state,session_ref FROM delivery WHERE id=?1 AND status='claimed'",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
     let Some((conversation, owner, epoch, saved, until, turn_state, session_ref)) = row else {
@@ -3645,11 +3765,16 @@ fn turn_record(
     token: &str,
     thread: &str,
     turn: &str,
+    reply: Option<(&str, &str)>,
 ) -> Result<Value, Box<dyn Error>> {
     check_id(thread)?;
     check_id(turn)?;
+    if reply.is_some_and(|(_, pinned)| pinned != thread) {
+        return Err(invalid("publisher thread changed"));
+    }
     let mut db = open(root, true)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    observed::check_transport(&tx, id, token, reply)?;
     let row:Option<TurnRecordRow>=tx.query_row(
         "SELECT conversation_id,epoch,transport_token,turn_state,thread_id,turn_id FROM delivery WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
     let Some((_conversation, _epoch, saved, state, old_thread, old_turn)) = row else {
@@ -3673,9 +3798,16 @@ fn turn_record(
     tx.commit()?;
     Ok(json!({"delivery_id":id,"turn_state":"recorded","thread_id":thread,"turn_id":turn}))
 }
-fn turn_finish(root: &Path, id: i64, token: &str, end: TurnEnd) -> Result<Value, Box<dyn Error>> {
+fn turn_finish(
+    root: &Path,
+    id: i64,
+    token: &str,
+    end: TurnEnd,
+    reply: Option<(&str, &str)>,
+) -> Result<Value, Box<dyn Error>> {
     let mut db = open(root, true)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    observed::check_transport(&tx, id, token, reply)?;
     let row: Option<(String, i64, String, Option<String>)> = tx
         .query_row(
             "SELECT conversation_id,epoch,transport_token,turn_state FROM delivery WHERE id=?1",
@@ -3689,6 +3821,7 @@ fn turn_finish(root: &Path, id: i64, token: &str, end: TurnEnd) -> Result<Value,
     if saved != token {
         return Err(invalid("turn reservation fence changed"));
     }
+    let _proof = observed::finish_proof(root, &tx, id, end)?;
     if state.as_deref() == Some(end.as_str()) {
         return Ok(json!({"delivery_id":id,"turn_state":end.as_str()}));
     }
@@ -3841,14 +3974,72 @@ fn inbox_approve_draft(
     tx.commit()?;
     Ok(json!({"delivery_id":id,"status":"replied","request_id":request,"already_approved":false}))
 }
+const STATUS_COLUMNS: &str = "id,cursor_start,cursor_end,owner,epoch,status,decision_request_id,draft_text,reason,resume_condition,due_at,turn_state,session_ref,thread_id,turn_id";
+
+fn status_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(
+        json!({"delivery_id":r.get::<_,i64>(0)?,"cursor_start":r.get::<_,i64>(1)?,"cursor_end":r.get::<_,i64>(2)?,"owner":r.get::<_,String>(3)?,"epoch":r.get::<_,i64>(4)?,"status":r.get::<_,String>(5)?,"request_id":r.get::<_,Option<String>>(6)?,"has_draft":r.get::<_,Option<String>>(7)?.is_some(),"reason":r.get::<_,Option<String>>(8)?,"condition":r.get::<_,Option<String>>(9)?,"due_at":r.get::<_,Option<i64>>(10)?,"turn_state":r.get::<_,Option<String>>(11)?,"session_ref":r.get::<_,Option<String>>(12)?,"thread_id":r.get::<_,Option<String>>(13)?,"turn_id":r.get::<_,Option<String>>(14)?}),
+    )
+}
+
+#[cfg(test)]
 fn inbox_status(root: &Path, id: &str) -> Result<Value, Box<dyn Error>> {
+    inbox_status_page(root, id, &StatusPage::default())
+}
+
+fn inbox_status_page(root: &Path, id: &str, page: &StatusPage) -> Result<Value, Box<dyn Error>> {
+    let after = page.after_delivery_id.unwrap_or(0);
+    let limit = page.limit.unwrap_or(STATUS_PAGE_DEFAULT);
+    if after < 0 || !(1..=STATUS_PAGE_MAX).contains(&limit) {
+        return Err(invalid(format!(
+            "inbox status page needs --after-delivery-id >= 0 and --limit 1..={STATUS_PAGE_MAX}"
+        )));
+    }
     let db = open(root, false)?;
     let b = binding(&db, id)?;
-    let mut stmt=db.prepare("SELECT id,cursor_start,cursor_end,owner,epoch,status,decision_request_id,draft_text,reason,resume_condition,due_at,turn_state,session_ref,thread_id,turn_id FROM delivery WHERE conversation_id=?1 ORDER BY id")?;
-    let rows=stmt.query_map([id],|r|Ok(json!({"delivery_id":r.get::<_,i64>(0)?,"cursor_start":r.get::<_,i64>(1)?,"cursor_end":r.get::<_,i64>(2)?,"owner":r.get::<_,String>(3)?,"epoch":r.get::<_,i64>(4)?,"status":r.get::<_,String>(5)?,"request_id":r.get::<_,Option<String>>(6)?,"has_draft":r.get::<_,Option<String>>(7)?.is_some(),"reason":r.get::<_,Option<String>>(8)?,"condition":r.get::<_,Option<String>>(9)?,"due_at":r.get::<_,Option<i64>>(10)?,"turn_state":r.get::<_,Option<String>>(11)?,"session_ref":r.get::<_,Option<String>>(12)?,"thread_id":r.get::<_,Option<String>>(13)?,"turn_id":r.get::<_,Option<String>>(14)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(
-        json!({"conversation_id":id,"owner":b.owner,"epoch":b.epoch,"watermark":b.watermark,"processed_cursor":b.processed_cursor,"deliveries":rows}),
-    )
+    let mut value = json!({"conversation_id":id,"owner":b.owner,"epoch":b.epoch,"watermark":b.watermark,"processed_cursor":b.processed_cursor});
+    if !page.selected() {
+        let mut stmt = db.prepare(&format!(
+            "SELECT {STATUS_COLUMNS} FROM delivery WHERE conversation_id=?1 ORDER BY id"
+        ))?;
+        let rows = stmt
+            .query_map([id], status_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        value["deliveries"] = json!(rows);
+        return Ok(value);
+    }
+    let active = if page.active_turns {
+        " AND turn_state IN ('reserved','recorded')"
+    } else {
+        ""
+    };
+    let mut stmt = db.prepare(&format!(
+        "SELECT {STATUS_COLUMNS} FROM delivery WHERE conversation_id=?1 AND id>?2{active} ORDER BY id LIMIT ?3"
+    ))?;
+    // Read one extra row to report whether another page exists.
+    let mut found = stmt
+        .query_map(params![id, after, limit + 1], status_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut has_more = found.len() as i64 > limit;
+    found.truncate(limit as usize);
+    let mut rows = Vec::with_capacity(found.len());
+    let mut bytes = 0;
+    for row in found {
+        bytes += serde_json::to_vec(&row)?.len() + 1;
+        if !rows.is_empty() && bytes > STATUS_PAGE_BYTES {
+            has_more = true;
+            break;
+        }
+        rows.push(row);
+    }
+    let next = rows
+        .last()
+        .and_then(|row| row["delivery_id"].as_i64())
+        .unwrap_or(after);
+    value["deliveries"] = json!(rows);
+    value["has_more"] = json!(has_more);
+    value["next_after_delivery_id"] = json!(next);
+    Ok(value)
 }
 
 fn inbox_cancel(
@@ -3894,9 +4085,11 @@ fn status(root: &Path, id: Option<&str>) -> Result<Value, Box<dyn Error>> {
     if let Some(id) = id {
         let b = binding(&db, id)?;
         let last_control:Option<Value>=db.query_row("SELECT action,epoch,reason,recorded_at FROM control_event WHERE conversation_id=?1 ORDER BY id DESC LIMIT 1",[id],|r|Ok(json!({"action":r.get::<_,String>(0)?,"epoch":r.get::<_,i64>(1)?,"reason":r.get::<_,Option<String>>(2)?,"recorded_at":r.get::<_,i64>(3)?}))).optional()?;
-        return Ok(
-            json!({"conversation_id":id,"channel_state_dir":b.state,"channel_id":b.channel_id,"session_id":b.session_id,"owner":b.owner,"input":b.input,"reply_policy":b.reply_policy,"control":b.control,"epoch":b.epoch,"watermark":b.watermark,"processed_cursor":b.processed_cursor,"owner_session_ref":b.session_ref,"last_control_event":last_control}),
-        );
+        let mut value = json!({"conversation_id":id,"channel_state_dir":b.state,"channel_id":b.channel_id,"session_id":b.session_id,"owner":b.owner,"input":b.input,"reply_policy":b.reply_policy,"control":b.control,"epoch":b.epoch,"watermark":b.watermark,"processed_cursor":b.processed_cursor,"owner_session_ref":b.session_ref,"last_control_event":last_control});
+        if let Some(thread) = handoff::thread_pin(&db, id, &b)? {
+            value["thread_id"] = json!(thread);
+        }
+        return Ok(value);
     }
     let mut stmt = db.prepare("SELECT conversation_id FROM binding ORDER BY conversation_id")?;
     let ids = stmt
@@ -3935,6 +4128,7 @@ pub fn run(root: &Path, action: CoordinatorAction) -> Result<(), Box<dyn Error>>
             input,
             reply_policy,
         )?,
+        CoordinatorAction::Handoff(args) => handoff::run(root, args)?,
         CoordinatorAction::Takeover {
             conversation_id,
             expected_epoch,
@@ -3956,6 +4150,28 @@ pub fn run(root: &Path, action: CoordinatorAction) -> Result<(), Box<dyn Error>>
         CoordinatorAction::ReconcileOutbox { conversation_id } => {
             reconcile_outbox(root, &conversation_id)?
         }
+        CoordinatorAction::Receipt {
+            query,
+            session_ref,
+            publisher,
+        } => query.read(
+            root,
+            receipt::Origin::Application {
+                session: &session_ref,
+                publisher: &publisher,
+            },
+        )?,
+        CoordinatorAction::OwnerReceipt {
+            query,
+            channel_id,
+            session_id,
+        } => query.read(
+            root,
+            receipt::Origin::LocalOwner {
+                channel: &channel_id,
+                session: &session_id,
+            },
+        )?,
         CoordinatorAction::Dispatch { action } => match action {
             DispatchAction::Claim {
                 worker,
@@ -4059,6 +4275,8 @@ pub fn run(root: &Path, action: CoordinatorAction) -> Result<(), Box<dyn Error>>
                 lease_seconds,
                 expected_epoch,
                 session_ref,
+                reply_publisher,
+                reply_thread,
             } => inbox_claim_for_session(
                 root,
                 &conversation_id,
@@ -4066,7 +4284,11 @@ pub fn run(root: &Path, action: CoordinatorAction) -> Result<(), Box<dyn Error>>
                 lease_seconds,
                 expected_epoch,
                 session_ref.as_deref(),
+                reply_publisher.as_deref().zip(reply_thread.as_deref()),
             )?,
+            InboxAction::CreateReplyOnce => observed::create(root)?,
+            InboxAction::ReplyResult => observed::result(root)?,
+            InboxAction::LinkCreatedReply => observed::link(root)?,
             InboxAction::Complete {
                 delivery_id,
                 token,
@@ -4117,6 +4339,7 @@ pub fn run(root: &Path, action: CoordinatorAction) -> Result<(), Box<dyn Error>>
                     due_at: None,
                 },
                 Some(&publisher),
+                None,
             )?,
             InboxAction::Resume {
                 delivery_id,
@@ -4147,20 +4370,33 @@ pub fn run(root: &Path, action: CoordinatorAction) -> Result<(), Box<dyn Error>>
                 delivery_id,
                 token,
                 session_ref,
-            } => turn_reserve(root, delivery_id, &token, &session_ref)?,
+                reply,
+            } => turn_reserve(root, delivery_id, &token, &session_ref, reply.identity())?,
             InboxAction::RecordTurn {
                 delivery_id,
                 token,
                 thread_id,
                 turn_id,
-            } => turn_record(root, delivery_id, &token, &thread_id, &turn_id)?,
+                reply,
+            } => turn_record(
+                root,
+                delivery_id,
+                &token,
+                &thread_id,
+                &turn_id,
+                reply.identity(),
+            )?,
             InboxAction::FinishTurn {
                 delivery_id,
                 token,
                 status,
-            } => turn_finish(root, delivery_id, &token, status)?,
+                reply,
+            } => turn_finish(root, delivery_id, &token, status, reply.identity())?,
             InboxAction::Show { delivery_id, owner } => inbox_show(root, delivery_id, &owner)?,
-            InboxAction::Status { conversation_id } => inbox_status(root, &conversation_id)?,
+            InboxAction::Status {
+                conversation_id,
+                page,
+            } => inbox_status_page(root, &conversation_id, &page)?,
         },
         CoordinatorAction::Status { conversation_id } => status(root, conversation_id.as_deref())?,
     };
@@ -4173,7 +4409,7 @@ mod tests {
     use super::*;
     use crate::cmd::channel::{self, ChannelAction};
 
-    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    pub(super) fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
         fs::create_dir(&source).unwrap();
@@ -4462,8 +4698,8 @@ mod tests {
             let claim = inbox_claim(&root, "conversation1", "owner1", 300, Some(1)).unwrap();
             let id = claim["delivery_id"].as_i64().unwrap();
             let token = claim["token"].as_str().unwrap();
-            turn_reserve(&root, id, token, "codex:synthetic:original").unwrap();
-            turn_record(&root, id, token, "original", "original-turn").unwrap();
+            turn_reserve(&root, id, token, "codex:synthetic:original", None).unwrap();
+            turn_record(&root, id, token, "original", "original-turn", None).unwrap();
             inbox_complete(
                 &root,
                 id,
@@ -4478,7 +4714,7 @@ mod tests {
                 },
             )
             .unwrap();
-            turn_finish(&root, id, token, TurnEnd::Completed).unwrap();
+            turn_finish(&root, id, token, TurnEnd::Completed, None).unwrap();
             configure(
                 &root,
                 "conversation1",
@@ -4580,12 +4816,12 @@ mod tests {
         let first = inbox_claim(&root, "conversation1", "owner1", 300, None).unwrap();
         let id = first["delivery_id"].as_i64().unwrap();
         let token = first["token"].as_str().unwrap();
-        turn_reserve(&root, id, token, "session1").unwrap();
+        turn_reserve(&root, id, token, "session1", None).unwrap();
         assert_eq!(
             inbox_claim(&root, "conversation1", "owner1", 300, None).unwrap()["status"],
             "empty"
         );
-        turn_record(&root, id, token, "thread1", "turn1").unwrap();
+        turn_record(&root, id, token, "thread1", "turn1", None).unwrap();
         inbox_complete(
             &root,
             id,
@@ -4603,9 +4839,9 @@ mod tests {
         let second = inbox_claim(&root, "conversation1", "owner1", 300, None).unwrap();
         let id2 = second["delivery_id"].as_i64().unwrap();
         let token2 = second["token"].as_str().unwrap();
-        assert!(turn_reserve(&root, id2, token2, "session1").is_err());
-        turn_finish(&root, id, token, TurnEnd::Completed).unwrap();
-        turn_reserve(&root, id2, token2, "session1").unwrap();
+        assert!(turn_reserve(&root, id2, token2, "session1", None).is_err());
+        turn_finish(&root, id, token, TurnEnd::Completed, None).unwrap();
+        turn_reserve(&root, id2, token2, "session1", None).unwrap();
         assert_eq!(
             inbox_show(&root, id2, "owner1").unwrap()["turn_state"],
             "reserved"
@@ -4649,6 +4885,108 @@ mod tests {
         );
     }
     #[test]
+    fn inbox_status_pages_are_bounded_and_unbounded_form_is_unchanged() {
+        let (_tmp, state, root) = fixture();
+        enroll(
+            &root,
+            "conversation1",
+            &state,
+            "owner1",
+            InputMode::Push,
+            ReplyPolicy::Observe,
+        )
+        .unwrap();
+        let db = open(&root, true).unwrap();
+        let reason = "r".repeat(512);
+        for n in 1..=7i64 {
+            let turn = if n == 3 || n == 6 {
+                Some("recorded")
+            } else {
+                None
+            };
+            db.execute("INSERT INTO delivery(conversation_id,cursor_start,cursor_end,owner,epoch,status,reason,turn_state,created_at,updated_at)
+                VALUES('conversation1',?1,?1,'owner1',1,'skipped',?2,?3,0,0)", params![n, reason, turn]).unwrap();
+        }
+        drop(db);
+        let ids = |value: &Value| -> Vec<i64> {
+            value["deliveries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["delivery_id"].as_i64().unwrap())
+                .collect()
+        };
+        let all = inbox_status(&root, "conversation1").unwrap();
+        assert_eq!(ids(&all), (1..=7).collect::<Vec<_>>());
+        assert!(all.get("has_more").is_none() && all.get("next_after_delivery_id").is_none());
+        let page = |after: Option<i64>, limit: Option<i64>, active_turns: bool| {
+            inbox_status_page(
+                &root,
+                "conversation1",
+                &StatusPage {
+                    after_delivery_id: after,
+                    limit,
+                    active_turns,
+                },
+            )
+        };
+        let first = page(None, Some(3), false).unwrap();
+        assert_eq!(ids(&first), vec![1, 2, 3]);
+        assert_eq!(
+            (
+                first["has_more"].as_bool(),
+                first["next_after_delivery_id"].as_i64()
+            ),
+            (Some(true), Some(3))
+        );
+        let last = page(Some(3), Some(4), false).unwrap();
+        assert_eq!(ids(&last), vec![4, 5, 6, 7]);
+        assert_eq!(last["has_more"], false);
+        assert_eq!(last["deliveries"][0], all["deliveries"][3]);
+        assert_eq!(
+            (last["owner"].as_str(), last["epoch"].as_i64()),
+            (Some("owner1"), Some(1))
+        );
+        let one = page(Some(4), Some(1), false).unwrap();
+        assert_eq!(ids(&one), vec![5]);
+        let empty = page(Some(7), None, false).unwrap();
+        assert_eq!(ids(&empty), Vec::<i64>::new());
+        assert_eq!(
+            (
+                empty["has_more"].as_bool(),
+                empty["next_after_delivery_id"].as_i64()
+            ),
+            (Some(false), Some(7))
+        );
+        let active = page(None, None, true).unwrap();
+        assert_eq!(ids(&active), vec![3, 6]);
+        assert_eq!(active["has_more"], false);
+        for (after, limit) in [
+            (Some(-1), None),
+            (None, Some(0)),
+            (None, Some(STATUS_PAGE_MAX + 1)),
+        ] {
+            assert!(page(after, limit, false).is_err());
+        }
+        // A byte budget, not only the row count, bounds one page.
+        let db = open(&root, true).unwrap();
+        let wide = "\u{1}".repeat(4096);
+        for n in 8..=80i64 {
+            db.execute("INSERT INTO delivery(conversation_id,cursor_start,cursor_end,owner,epoch,status,reason,created_at,updated_at)
+                VALUES('conversation1',?1,?1,'owner1',1,'skipped',?2,0,0)", params![n, wide]).unwrap();
+        }
+        drop(db);
+        let bounded = page(Some(7), Some(STATUS_PAGE_MAX), false).unwrap();
+        let returned = ids(&bounded);
+        assert!(!returned.is_empty() && returned.len() < 73);
+        assert!(serde_json::to_vec(&bounded).unwrap().len() <= STATUS_PAGE_BYTES + 4096);
+        assert_eq!(bounded["has_more"], true);
+        assert_eq!(
+            bounded["next_after_delivery_id"].as_i64(),
+            returned.last().copied()
+        );
+    }
+    #[test]
     fn terminal_old_turn_rehomes_undecided_delivery_and_retains_transport_history() {
         let (_tmp, state, root) = fixture();
         enroll(
@@ -4665,7 +5003,7 @@ mod tests {
         let claim = inbox_claim(&root, "conversation1", "owner1", 300, None).unwrap();
         let id = claim["delivery_id"].as_i64().unwrap();
         let token = claim["token"].as_str().unwrap();
-        turn_reserve(&root, id, token, "session1").unwrap();
+        turn_reserve(&root, id, token, "session1", None).unwrap();
         configure(
             &root,
             "conversation1",
@@ -4682,8 +5020,8 @@ mod tests {
         assert!(
             inbox_claim(&root, "conversation1", "owner2", 300, None).unwrap()["status"] == "empty"
         );
-        turn_record(&root, id, token, "thread1", "turn1").unwrap();
-        turn_finish(&root, id, token, TurnEnd::Completed).unwrap();
+        turn_record(&root, id, token, "thread1", "turn1", None).unwrap();
+        turn_finish(&root, id, token, TurnEnd::Completed, None).unwrap();
         let resumed = inbox_claim(&root, "conversation1", "owner2", 300, None).unwrap();
         assert_eq!(resumed["delivery_id"], id);
         let db = open(&root, false).unwrap();

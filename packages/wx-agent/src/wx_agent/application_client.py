@@ -2,9 +2,9 @@
 
 This is trusted local configuration, not an application credential boundary.
 The outbox and coordinator remain the only intent and attempt journals.
-Both public methods take the original local business request key (for example,
-``notice-001``). Their result returns the full ``app_a.notice-001`` ID; pass
-the original key to ``status``, never the returned full ID.
+Use the original local business request key (for example, ``notice-001``)
+for every call. Send and status include the full ``app_a.notice-001`` ID;
+the current-session receipt contains only a status and attempt number.
 """
 from __future__ import annotations
 
@@ -23,6 +23,27 @@ from .macos_sender_driver import Refused, validate_text
 APP_ID = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,39}\Z")
 LOCAL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 CONVERSATION_ID = re.compile(r"[0-9a-f]{32}\Z")
+MANAGED_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}\Z")
+
+
+def valid_receipt(value) -> bool:
+    """Reject legacy, media and malformed responses at each transport boundary."""
+    if not isinstance(value, dict) or set(value) != {"status", "attempt_number"}:
+        return False
+    status, attempt = value["status"], value["attempt_number"]
+    if type(attempt) is not int or not 0 <= attempt < 2**63:
+        return False
+    if status == "managed_queued":
+        return attempt == 0
+    return attempt > 0 and status in (
+        "attempt_recorded", "failed", "indeterminate", "ui_observed", "recipient_confirmed")
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
 
 
 class ApplicationError(RuntimeError):
@@ -54,8 +75,8 @@ def _private_config(path: Path) -> dict:
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o077:
         raise ApplicationError("config_not_private")
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError) as exc:
+        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         raise ApplicationError("invalid_config") from exc
     if not isinstance(value, dict):
         raise ApplicationError("invalid_config")
@@ -68,7 +89,8 @@ class ApplicationClient:
     def __init__(self, config_path: Path, transport: Optional[Callable] = None, timeout: float = 30):
         value = _private_config(Path(config_path))
         if set(value) != {"version", "application_id", "wx_agent", "wx_cli",
-                          "conversation_config", "coordinator_root", "conversations"} or value["version"] != 1:
+                          "conversation_config", "coordinator_root", "conversations"} or (
+                type(value["version"]) is not int or value["version"] != 1):
             raise ApplicationError("invalid_config")
         application_id = value["application_id"]
         if not isinstance(application_id, str) or not APP_ID.fullmatch(application_id):
@@ -182,6 +204,34 @@ class ApplicationClient:
             raise ResultUnknown("response_identity_unknown", full_id)
         return {"application_id": self.application_id, "conversation_id": conversation_id,
                 "request_id": full_id, "status": value["status"]}
+
+    def receipt(self, conversation_id: str, request_id: str, *, session_ref: str) -> dict:
+        """Read only the current pinned session's managed text intent, in a single Rust snapshot."""
+        full_id = self.full_request_id(request_id)
+        entry = self._entry(conversation_id)
+        if (not isinstance(session_ref, str) or not MANAGED_ID.fullmatch(session_ref)
+                or not MANAGED_ID.fullmatch(entry["owner"]) or entry["expected_epoch"] >= 2**63):
+            raise ApplicationError("invalid_scope")
+        # Never run status / outbox show, even as a preflight or fallback. The
+        # coordinator validates the configured mapping and grant in one read.
+        argv = [str(self.wx_cli), "coordinator", "--state-dir", str(self.coordinator_root),
+                "receipt", "--conversation-id", conversation_id,
+                "--channel-state-dir", str(entry["state_dir"]), "--owner", entry["owner"],
+                "--expected-epoch", str(entry["expected_epoch"]), "--session-ref", session_ref,
+                "--publisher", self.application_id, "--request-id", full_id]
+        try:
+            result = self._transport(argv, None, self.timeout)
+            if result.returncode != 0:
+                # Do not relay arbitrary backend diagnostics, request IDs or paths.
+                raise ApplicationError("receipt_unavailable")
+            if len(result.stdout) > 512:
+                raise ValueError("oversized receipt")
+            value = json.loads(result.stdout, object_pairs_hook=unique_fields)
+        except (subprocess.TimeoutExpired, OSError, ValueError, TypeError, RecursionError):
+            raise ResultUnknown("receipt_unknown") from None
+        if not valid_receipt(value):
+            raise ResultUnknown("receipt_unknown")
+        return value
 
     def status(self, conversation_id: str, request_id: str) -> dict:
         """Read an original business key after handback without granting a send."""
