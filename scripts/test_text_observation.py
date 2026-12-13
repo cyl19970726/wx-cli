@@ -139,6 +139,23 @@ class TextObservationTests(unittest.TestCase):
         self.add_event(dict(self.event, server_id=901))
         self.reconcile(okay=False)
 
+    def test_owner_receipt_follows_a_late_observation_without_replacing_the_attempt(self):
+        def receipt(status):
+            before = [db.read_bytes() for db in (self.coord, self.out)]
+            for _ in range(2):
+                response = self.call("coordinator", self.ui, "owner-receipt",
+                                     "--conversation-id", "synthetic-conversation",
+                                     "--channel-state-dir", self.state, "--owner", "synthetic-owner",
+                                     "--expected-epoch", 1, "--channel-id", self.binding["channel_id"],
+                                     "--session-id", "synthetic-session", "--request-id", self.rid)
+                self.assertEqual(response, {"status": status, "attempt_number": 1})
+            self.assertEqual([db.read_bytes() for db in (self.coord, self.out)], before)
+            self.assertEqual(self.attempts(), self.before_attempt)
+
+        receipt("indeterminate")
+        self.assertEqual(self.reconcile()["new_send_attempts"], 0)
+        receipt("ui_observed")
+
     def test_revisions_of_one_id_are_not_duplicates(self):
         self.add_event(self.event, kind="message_updated")
         self.assertEqual(self.reconcile(cursor=3)["status"], "ui_observed")

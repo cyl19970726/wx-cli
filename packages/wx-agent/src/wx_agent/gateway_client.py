@@ -12,7 +12,9 @@ import stat
 import subprocess
 import sys
 
-from .gateway import MAX_REQUEST, MAX_RESPONSE, CORRELATION, GatewayError, _private_json
+from .application_client import unique_fields, valid_receipt
+from . import observed_reply
+from .gateway import MAX_REQUEST, MAX_RESPONSE, CORRELATION, GatewayError, _private_json, _fields, PARAMS
 
 
 SSH_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
@@ -55,7 +57,7 @@ class GatewayClient:
         keys = {"version", "application_id", "token", "command"}
         optional = {"ssh_target", "ssh_config"}
         if (not keys <= set(value) or set(value) - keys - optional
-                or value["version"] != 1):
+                or type(value["version"]) is not int or value["version"] != 1):
             raise GatewayError("invalid_config")
         command = value["command"]
         if (not isinstance(command, list) or len(command) != 4
@@ -85,6 +87,14 @@ class GatewayClient:
         if not isinstance(correlation, str) or not CORRELATION.fullmatch(correlation):
             raise GatewayError("invalid_request")
         self.last_id = correlation
+        delivery_reply = observed_reply.selected(method, params)
+        if delivery_reply and not observed_reply.valid_params(method, params):
+            raise GatewayRejected("invalid_params", correlation)
+        if method == "receipt":
+            try:
+                _fields(params, *PARAMS[method])
+            except GatewayError as exc:
+                raise GatewayRejected(exc.code, correlation) from exc
         payload = json.dumps({"protocol_version": 1, "id": correlation,
                               "application_id": self.application_id, "token": self.token,
                               "method": method, "params": params}, ensure_ascii=False).encode()
@@ -105,17 +115,34 @@ class GatewayClient:
         if len(done.stdout) > MAX_RESPONSE:
             raise GatewayUnknown("response_unknown", correlation)
         try:
-            response = json.loads(done.stdout.decode("utf-8"))
-        except (UnicodeError, ValueError) as exc:
+            response = json.loads(done.stdout.decode("utf-8"), object_pairs_hook=unique_fields)
+        except (UnicodeError, ValueError, RecursionError) as exc:
             raise GatewayUnknown("response_unknown", correlation) from exc
         if (not isinstance(response, dict) or set(response) != {"protocol_version", "id", "ok"} | (
                 {"result"} if response.get("ok") is True else {"error"})
-                or response.get("protocol_version") != 1 or response.get("id") != correlation):
+                or type(response.get("protocol_version")) is not int or response["protocol_version"] != 1
+                or response.get("id") != correlation):
             raise GatewayUnknown("response_unknown", correlation)
         if response["ok"] is True and done.returncode == 0 and isinstance(response["result"], dict):
+            if delivery_reply and not observed_reply.valid_response(method, params, self.application_id, response["result"]):
+                raise GatewayUnknown("response_unknown", correlation)
+            if method == "receipt" and not valid_receipt(response["result"]):
+                raise GatewayUnknown("response_unknown", correlation)
             return response["result"]
         if response["ok"] is False and isinstance(response["error"], dict):
             code = response["error"].get("code")
+            if delivery_reply and (set(response["error"]) != {"code"} or code not in (
+                    "result_unknown", "auth_failed", "permission_denied", "method_denied", "invalid_params",
+                    "invalid_request", "invalid_config", "conversation_out_of_scope", "delivery_out_of_scope",
+                    "binding_changed", "backend_unavailable", "operation_failed", "response_too_large",
+                    "request_too_large", "invalid_request_id", "already_namespaced",
+                    *observed_reply.REFUSALS.get(method, ()))):
+                raise GatewayUnknown("response_unknown", correlation)
+            if method == "receipt" and (set(response["error"]) != {"code"} or code not in (
+                    "result_unknown", "auth_failed", "permission_denied", "method_denied", "invalid_params",
+                    "conversation_out_of_scope", "invalid_request", "invalid_request_id", "already_namespaced",
+                    "invalid_config", "operation_failed", "response_too_large", "request_too_large")):
+                raise GatewayUnknown("response_unknown", correlation)
             if code == "result_unknown":
                 raise GatewayUnknown(code, correlation)
             if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,40}", code):
@@ -126,7 +153,7 @@ class GatewayClient:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("method")
+    parser.add_argument("method", help="Gateway method. Use receipt for a pinned lookup or reply_result for a bound publisher creation.")
     parser.add_argument("--params-stdin", action="store_true", required=True)
     args = parser.parse_args(argv)
     correlation = None
@@ -134,14 +161,14 @@ def main(argv=None):
         raw = sys.stdin.buffer.read(MAX_REQUEST + 1)
         if len(raw) > MAX_REQUEST:
             raise GatewayError("request_too_large")
-        params = json.loads(raw.decode("utf-8"))
+        params = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
         client = GatewayClient(args.config)
         result = client.request(args.method, params)
         correlation = client.last_id
         value = {"protocol_version": 1, "id": correlation, "ok": True, "result": result}
     except GatewayClientError as exc:
         value = {"protocol_version": 1, "id": exc.request_id, "ok": False, "error": {"code": exc.code}}
-    except (GatewayError, UnicodeError, ValueError, OSError):
+    except (GatewayError, UnicodeError, ValueError, OSError, RecursionError):
         value = {"protocol_version": 1, "id": correlation, "ok": False, "error": {"code": "invalid_request"}}
     print(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
     return 0 if value["ok"] else 1

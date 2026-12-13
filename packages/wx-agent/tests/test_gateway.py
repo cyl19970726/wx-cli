@@ -70,8 +70,11 @@ class GatewayTests(unittest.TestCase):
                         "status": "claimed", "delivery_id": 9, "token": "lease1",
                         "channel_state_dir": str(self.root / "state")}
             if parts[:2] == ("inbox", "status"):
-                return {"conversation_id": CID, "owner": self.binding["owner"],
-                        "epoch": self.binding["epoch"], "deliveries": self.transport_rows}
+                value = {"conversation_id": CID, "owner": self.binding["owner"],
+                         "epoch": self.binding["epoch"], "deliveries": self.transport_rows}
+                if "--limit" in parts:  # the bounded form reports whether more rows exist
+                    value.update(has_more=False, next_after_delivery_id=0)
+                return value
             return {"delivery_id": 9, "turn_state": "reserved"}
         self.gateway._co = co
         self.patch = mock.patch.object(gateway, "ApplicationClient", return_value=self.client)
@@ -168,6 +171,118 @@ class GatewayTests(unittest.TestCase):
                                str(self.policy), "request"], input=b"x" * (gateway.MAX_REQUEST + 1),
                               capture_output=True, timeout=10)
         self.assertEqual(json.loads(done.stdout)["error"]["code"], "request_too_large")
+
+    def test_binding_exposes_only_the_authorized_thread_after_host_binding(self):
+        params = {"conversation_id": CID}
+        legacy = self.gateway.handle(self.envelope("binding", params))["result"]
+        self.assertIsNone(legacy["owner_session_ref"])
+        self.assertNotIn("thread_id", legacy)
+        self.binding.update(owner_session_ref="codex:host:thread1")
+        result = self.gateway.handle(self.envelope("binding", params))["result"]
+        self.assertEqual(result["thread_id"], "thread1")
+        self.assertEqual(result["owner_session_ref"], self.binding["owner_session_ref"])
+        self.assertNotIn("channel_state_dir", result)
+        self.assertFalse(self.gateway.handle(self.envelope("binding", {**params, "thread_id": "other"}))["ok"])
+
+    def test_strict_binding_rechecks_before_claim_and_preserves_pending_identity(self):
+        self.grant["session_bindings"][CID]["require_bound_session"] = True
+        self.save()
+        strict = gateway.Gateway(self.policy)
+        strict._co = self.gateway._co
+        params = {"conversation_id": CID}
+        self.binding.update(owner_session_ref="codex:host:thread1")
+        self.assertTrue(strict.handle(self.envelope("binding", params))["ok"])
+        self.transport_rows = [{"status": "pending", "session_ref": None},
+                               {"status": "claimed", "session_ref": "codex:host:thread1"}]
+        rows = strict.handle(self.envelope("inbox_status", params))["result"]["deliveries"]
+        self.assertNotIn("session_ref", rows[0])
+        self.assertEqual(rows[1], self.transport_rows[1])
+        self.assertIsNone(self.gateway.handle(self.envelope("inbox_status", params))["result"]["deliveries"][0]["session_ref"])
+        for change in ({"owner_session_ref": None}, {"owner_session_ref": "other"}, {"epoch": 4},
+                       {"owner": "other"}, {"control": "paused"}, {"conversation_id": OTHER}, {"thread_id": "other"}):
+            with self.subTest(change=change), mock.patch.dict(self.binding, change):
+                for method in ("binding", "inbox_claim"):
+                    self.assertEqual(strict.handle(self.envelope(method, params))["error"]["code"], "binding_changed")
+        self.assertFalse(any(parts[:2] == ("inbox", "claim") for parts, _ in self.calls))
+        self.grant["session_bindings"][CID]["require_bound_session"] = 1
+        self.save()
+        with self.assertRaises(gateway.GatewayError):
+            gateway.Gateway(self.policy)
+
+    def test_inbox_status_page_is_optional_bounded_and_validated(self):
+        params = {"conversation_id": CID}
+        self.transport_rows = [{"delivery_id": 4, "status": "skipped", "session_ref": None}]
+        legacy = self.gateway.handle(self.envelope("inbox_status", params))
+        self.assertTrue(legacy["ok"], legacy)
+        self.assertEqual(self.calls[-1][0], ("inbox", "status", "--conversation-id", CID))
+        self.assertNotIn("has_more", legacy["result"])
+        paged_rows = {"has_more": True, "next_after_delivery_id": 4}
+        co = self.gateway._co
+        def paged(client, *parts, data=None):
+            value = co(client, *parts, data=data)
+            return dict(value, **paged_rows) if "--limit" in parts else value
+        self.gateway._co = paged
+        result = self.gateway.handle(self.envelope("inbox_status", dict(params, after_delivery_id=3, limit=1)))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.calls[-1][0], ("inbox", "status", "--conversation-id", CID,
+                                             "--after-delivery-id", 3, "--limit", 1))
+        self.assertEqual((result["result"]["has_more"], result["result"]["next_after_delivery_id"]), (True, 4))
+        self.gateway.handle(self.envelope("inbox_status", dict(params, limit=2)))
+        self.assertEqual(self.calls[-1][0][3:], (CID, "--after-delivery-id", 0, "--limit", 2))
+        self.gateway.handle(self.envelope("inbox_status", dict(params, after_delivery_id=0)))
+        self.assertEqual(self.calls[-1][0][-1], gateway.STATUS_PAGE_DEFAULT)
+        count = len(self.calls)
+        for bad in ({"limit": 0}, {"limit": gateway.STATUS_PAGE_MAX + 1}, {"limit": True}, {"limit": None},
+                    {"after_delivery_id": -1}, {"after_delivery_id": "1"}, {"after_delivery_id": 2**63}):
+            response = self.gateway.handle(self.envelope("inbox_status", dict(params, **bad)))
+            self.assertEqual(response["error"]["code"], "invalid_params", bad)
+        self.assertFalse(any(parts[:2] == ("inbox", "status") for parts, _ in self.calls[count:]))
+        paged_rows.update(has_more="yes")
+        response = self.gateway.handle(self.envelope("inbox_status", dict(params, limit=1)))
+        self.assertEqual(response["error"]["code"], "backend_unavailable")
+        self.transport_rows = [{"delivery_id": 4}, {"delivery_id": 5}]
+        paged_rows.update(has_more=False)
+        response = self.gateway.handle(self.envelope("inbox_status", dict(params, limit=1)))
+        self.assertEqual(response["error"]["code"], "backend_unavailable")
+
+    def test_transport_status_reads_only_one_bounded_page_of_active_turns(self):
+        self.transport_rows = []
+        co = self.gateway._co
+        more = {"has_more": False}
+        def bounded(client, *parts, data=None):
+            value = co(client, *parts, data=data)
+            return dict(value, **more) if parts[:2] == ("inbox", "status") else value
+        self.gateway._co = bounded
+        result = self.gateway.handle(self.envelope("transport_status", {"conversation_id": CID}))
+        self.assertEqual(result["result"], {"conversation_id": CID, "deliveries": []})
+        status_call = next(parts for parts, _ in self.calls if parts[:2] == ("inbox", "status"))
+        self.assertEqual(status_call, ("inbox", "status", "--conversation-id", CID, "--active-turns",
+                                       "--limit", gateway.STATUS_PAGE_MAX))
+        more.update(has_more=True)
+        result = self.gateway.handle(self.envelope("transport_status", {"conversation_id": CID}))
+        self.assertEqual(result["error"]["code"], "backend_unavailable")
+
+    def test_transport_status_falls_back_to_a_cli_built_before_paging(self):
+        self.transport_rows = []
+        co = self.gateway._co
+        def old_cli(client, *parts, data=None):
+            if parts[:2] == ("inbox", "status") and "--active-turns" in parts:
+                raise gateway.GatewayError("backend_unavailable")
+            return co(client, *parts, data=data)
+        self.gateway._co = old_cli
+        result = self.gateway.handle(self.envelope("transport_status", {"conversation_id": CID}))
+        self.assertEqual(result["result"], {"conversation_id": CID, "deliveries": []})
+        status_calls = [parts for parts, _ in self.calls if parts[:2] == ("inbox", "status")]
+        self.assertEqual(status_calls[-1], ("inbox", "status", "--conversation-id", CID))
+        # A paged answer to the unpaged call is never taken as the whole list.
+        def paged_twice(client, *parts, data=None):
+            if parts[:2] == ("inbox", "status") and "--active-turns" in parts:
+                raise gateway.GatewayError("backend_unavailable")
+            value = co(client, *parts, data=data)
+            return dict(value, has_more=False) if parts[:2] == ("inbox", "status") else value
+        self.gateway._co = paged_twice
+        result = self.gateway.handle(self.envelope("transport_status", {"conversation_id": CID}))
+        self.assertEqual(result["error"]["code"], "backend_unavailable")
 
     def test_claim_uses_pinned_epoch_and_strips_internal_path(self):
         result = self.gateway.handle(self.envelope("inbox_claim", {"conversation_id": CID}))
