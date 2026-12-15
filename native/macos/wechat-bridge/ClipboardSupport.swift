@@ -56,6 +56,82 @@ struct ClipboardSnapshot {
     }
 }
 
+/// How a composer read left the clipboard.
+enum ClipboardRestoration: Equatable {
+    /// The snapshot taken before the read is back exactly.
+    case restored
+    /// Copy was never pressed and the clipboard changed outside the helper;
+    /// that change is kept.
+    case keptExternal
+    /// The snapshot could not be put back; the helper's neutral text is there.
+    case neutral
+}
+
+/// Fixed plain text left in place of a snapshot that cannot be put back. It
+/// holds nothing from the composer, and the next send can snapshot it.
+let clipboardNeutralText = "WX-BRIDGE-CLIPBOARD-RESET"
+
+/// The helper's ownership of the clipboard for one composer read, in a fixed
+/// order: snapshot the clipboard, put the helper's sentinel in, read (press
+/// Copy and inspect what it wrote), restore, and only then return the read's
+/// verdict or rethrow its refusal.
+///
+/// Once Copy is pressed the clipboard holds what the helper's own Copy wrote:
+/// WeChat's rich-text draft when the composer was not empty, which a later
+/// snapshot cannot read ("Cannot snapshot a clipboard item"). So after Copy the
+/// snapshot always goes back, whatever the read found; if it cannot go back
+/// exactly, the neutral text goes in its place and the caller records that in
+/// the attempt. Before Copy only an unchanged sentinel is replaced, so a change
+/// made outside the helper is kept.
+final class ComposerClipboard {
+    let snapshot: ClipboardSnapshot
+    let sentinel: String
+    let ownedCount: Int
+    private(set) var copyPressed = false
+
+    init(board: NSPasteboard = .general, sentinel: String) throws {
+        snapshot = try ClipboardSnapshot.capture(board: board)
+        self.sentinel = sentinel
+        ownedCount = try setClipboardString(sentinel, snapshot: snapshot)
+    }
+
+    /// Call immediately before pressing Copy.
+    func pressingCopy() {
+        copyPressed = true
+    }
+
+    func settle(restore: (ClipboardSnapshot, Int) throws -> Void = { try $0.restore(ifCurrentCount: $1) })
+        -> ClipboardRestoration {
+        let board = snapshot.board
+        if !copyPressed && board.changeCount != ownedCount {
+            return .keptExternal
+        }
+        do {
+            try restore(snapshot, board.changeCount)
+            return .restored
+        } catch {
+            board.clearContents()
+            _ = board.setString(clipboardNeutralText, forType: .string)
+            return .neutral
+        }
+    }
+
+    /// Restore the clipboard, report how, then return the read's value or
+    /// rethrow its refusal. A read that succeeded still fails when the
+    /// snapshot could not be put back.
+    func finish<T>(_ outcome: Result<T, Error>,
+                   restore: (ClipboardSnapshot, Int) throws -> Void = { try $0.restore(ifCurrentCount: $1) },
+                   record: (ClipboardRestoration) -> Void) throws -> T {
+        let settled = settle(restore: restore)
+        record(settled)
+        let value = try outcome.get()
+        guard settled == .restored else {
+            throw ClipboardFailure("Could not restore original clipboard")
+        }
+        return value
+    }
+}
+
 func setClipboardString(_ value: String, snapshot: ClipboardSnapshot) throws -> Int {
     let board = snapshot.board
     guard board.changeCount == snapshot.changeCount else { throw ClipboardFailure("Clipboard changed before helper write") }

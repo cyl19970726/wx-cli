@@ -3,6 +3,13 @@ import Foundation
 import CryptoKit
 import ImageIO
 
+/// Promises data and never provides it, as WeChat's copied rich-text draft
+/// reads to the helper.
+private final class UnreadableProvider: NSObject, NSPasteboardItemDataProvider {
+    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem,
+                    provideDataForType type: NSPasteboard.PasteboardType) {}
+}
+
 @main struct ParameterTests {
     static func main() {
         headerBandCalibrationChecks()
@@ -356,7 +363,118 @@ import ImageIO
             preconditionFailure("external clipboard change must block restore")
         } catch {}
         precondition(board.string(forType: .string) == "external")
+        composerClipboardChecks()
         print("Parameter checks and named-pasteboard restoration checks passed")
+    }
+
+    /// The composer read order: snapshot, read, restore, refuse.
+    static func composerClipboardChecks() {
+        struct Refusal: Error {}
+        let original = NSPasteboard.PasteboardType("io.codex.test-original")
+        func boardHolding(_ bytes: Data) -> NSPasteboard {
+            let board = NSPasteboard(name: NSPasteboard.Name("codex-composer-tests-" + UUID().uuidString))
+            board.clearContents()
+            let item = NSPasteboardItem()
+            precondition(item.setData(bytes, forType: original))
+            precondition(board.writeObjects([item]))
+            return board
+        }
+        func refusal(_ clipboard: ComposerClipboard,
+                     restore: (ClipboardSnapshot, Int) throws -> Void = { try $0.restore(ifCurrentCount: $1) })
+            -> ClipboardRestoration? {
+            var settled: ClipboardRestoration?
+            do {
+                let _: String = try clipboard.finish(.failure(Refusal()), restore: restore) { settled = $0 }
+                preconditionFailure("the read's refusal must surface")
+            } catch is Refusal {
+            } catch {
+                preconditionFailure("unexpected error: \(error)")
+            }
+            return settled
+        }
+
+        // A non-empty composer: the helper's Copy leaves WeChat's draft, whose
+        // promised data a later snapshot cannot read. The snapshot is back
+        // before the refusal reaches the caller, and the next send's snapshot
+        // works again.
+        let provider = UnreadableProvider()
+        let board = boardHolding(Data([7, 8, 9]))
+        var order: [String] = []
+        let clipboard = try! ComposerClipboard(board: board, sentinel: "CODEX-COPY-test")
+        order.append("snapshot")
+        precondition(board.string(forType: .string) == "CODEX-COPY-test")
+        clipboard.pressingCopy()
+        board.clearContents()
+        let draft = NSPasteboardItem()
+        precondition(draft.setDataProvider(provider, forTypes: [NSPasteboard.PasteboardType("io.codex.test-draft")]))
+        precondition(board.writeObjects([draft]))
+        do {
+            _ = try ClipboardSnapshot.capture(board: board)
+            preconditionFailure("the copied draft must not be snapshot-readable")
+        } catch {
+            precondition(String(describing: error) == "Cannot snapshot a clipboard item")
+        }
+        order.append("read")
+        do {
+            let _: String = try clipboard.finish(.failure(Refusal())) { settled in
+                precondition(settled == .restored)
+                precondition(board.data(forType: original) == Data([7, 8, 9]))
+                order.append("restore")
+            }
+            preconditionFailure("the read's refusal must surface")
+        } catch is Refusal {
+            precondition(board.data(forType: original) == Data([7, 8, 9]))
+            order.append("refuse")
+        } catch {
+            preconditionFailure("unexpected error: \(error)")
+        }
+        precondition(order == ["snapshot", "read", "restore", "refuse"])
+        precondition((try? ClipboardSnapshot.capture(board: board)) != nil)
+
+        // A snapshot that cannot go back exactly leaves the neutral text,
+        // reported for the attempt; the refusal still surfaces unchanged.
+        let lost = boardHolding(Data([1]))
+        let lostRead = try! ComposerClipboard(board: lost, sentinel: "CODEX-COPY-lost")
+        lostRead.pressingCopy()
+        lost.clearContents()
+        precondition(lost.setString("copied draft", forType: .string))
+        precondition(refusal(lostRead, restore: { _, _ in throw ClipboardFailure("Could not restore original clipboard") }) == .neutral)
+        precondition(lost.string(forType: .string) == clipboardNeutralText)
+        precondition((try? ClipboardSnapshot.capture(board: lost)) != nil)
+        // A read that succeeded still fails without an exact restore.
+        let lostAgain = try! ComposerClipboard(board: lost, sentinel: "CODEX-COPY-lost-2")
+        lostAgain.pressingCopy()
+        do {
+            let _: String = try lostAgain.finish(.success("draft"),
+                                                 restore: { _, _ in throw ClipboardFailure("lost") }) { _ in }
+            preconditionFailure("an unrestored clipboard must fail the read")
+        } catch {
+            precondition(String(describing: error) == "Could not restore original clipboard")
+        }
+        precondition(lost.string(forType: .string) == clipboardNeutralText)
+
+        // An empty composer: Copy changes nothing, the read succeeds, and the
+        // snapshot is back.
+        let empty = boardHolding(Data([4, 5]))
+        let emptyRead = try! ComposerClipboard(board: empty, sentinel: "CODEX-COPY-empty")
+        emptyRead.pressingCopy()
+        var emptySettled: ClipboardRestoration?
+        let value: String = try! emptyRead.finish(.success("")) { emptySettled = $0 }
+        precondition(value == "" && emptySettled == .restored)
+        precondition(empty.data(forType: original) == Data([4, 5]))
+
+        // Before Copy, a change made outside the helper is kept; an
+        // unchanged sentinel goes back.
+        let external = boardHolding(Data([2]))
+        let externalRead = try! ComposerClipboard(board: external, sentinel: "CODEX-COPY-external")
+        external.clearContents()
+        precondition(external.setString("external change", forType: .string))
+        precondition(refusal(externalRead) == .keptExternal)
+        precondition(external.string(forType: .string) == "external change")
+        let untouched = boardHolding(Data([3]))
+        precondition(refusal(try! ComposerClipboard(board: untouched, sentinel: "CODEX-COPY-untouched")) == .restored)
+        precondition(untouched.data(forType: original) == Data([3]))
+        withExtendedLifetime(provider) {}
     }
 
     static func headerBandCalibrationChecks() {
