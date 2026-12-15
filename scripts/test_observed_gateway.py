@@ -448,6 +448,55 @@ class PublisherReplyTests(unittest.TestCase):
         self.assertEqual(self.call("inbox_claim")["delivery_id"], self.delivery + 1)
         self.assertEqual(self.counts(), (1, 1, 1, 1, 1))
 
+    def cancel_reply(self, attempt):
+        cancelled = self.fixture.cli("coordinator", self.fixture.ui, "dispatch", "cancel-request",
+                                     "--conversation-id", self.cid, "--request-id", self.full,
+                                     "--expected-attempt", attempt, "--reason", "Synthetic withdrawal")
+        self.assertEqual((cancelled["status"], cancelled["result"]), ("done", "cancelled_by_user"))
+        for method, params in (("reply_result", self.query), ("complete_observed_reply", self.complete),
+                               ("finish_turn", dict(self.lease, status="completed"))):
+            with self.assertRaises(GatewayUnknown):
+                self.call(method, **params)
+
+    def test_cancelled_unattempted_reply_releases_turn_without_replay(self):
+        self.record()
+        self.call("create_reply_once", **self.create)
+        self.cancel_reply(0)
+        end = self.call("finish_turn", **self.lease, status="interrupted")
+        self.assertEqual(end["turn_state"], "interrupted")
+        self.resume()
+        claim = self.call("inbox_claim")
+        self.assertEqual(claim["delivery_id"], self.delivery)
+        self.assertNotEqual(claim["token"], self.lease["token"])
+        done = self.call("complete", delivery_id=self.delivery, token=claim["token"],
+                         decision="skip", reason="Synthetic withdrawal")
+        self.assertEqual((done["status"], done["request_id"]), ("skipped", None))
+        again = self.fixture.cli("coordinator", self.fixture.ui, "enqueue", "--conversation-id", self.cid,
+                                 "--request-id", self.full, "--expected-epoch", 1)
+        self.assertEqual((again["status"], again["result"]), ("done", "cancelled_by_user"))
+        self.assertEqual(self.counts(), (1, 1, 1, 1, 0))
+
+    def test_cancelled_failed_reply_can_be_set_aside(self):
+        self.record()
+        self.call("create_reply_once", **self.create)
+        self.fail_first_attempt()
+        self.cancel_reply(1)
+        self.assertEqual(self.call("finish_turn", **self.lease, status="failed")["turn_state"], "failed")
+        done = self.call("complete", **self.lease, decision="skip", reason="Synthetic withdrawal")
+        self.assertEqual(done["status"], "skipped")
+        self.assertEqual(self.counts(), (1, 1, 1, 1, 1))
+
+    def test_cancelled_indeterminate_reply_stays_unresolved(self):
+        self.record()
+        self.call("create_reply_once", **self.create)
+        self.indeterminate_first_attempt()
+        self.cancel_reply(1)
+        for method, params in (("finish_turn", dict(self.lease, status="failed")),
+                               ("complete", dict(self.lease, decision="skip", reason="Synthetic unknown"))):
+            with self.assertRaises(GatewayUnknown):
+                self.call(method, **params)
+        self.assertEqual(self.counts(), (1, 1, 0, 1, 1))
+
     def test_blocked_unsent_reply_finishes_failed_and_is_never_sent(self):
         self.record()
         self.call("create_reply_once", **self.create)

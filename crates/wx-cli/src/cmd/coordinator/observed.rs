@@ -200,25 +200,46 @@ fn creation_claim(db: &Connection, id: i64) -> Result<Option<i64>> {
         .optional()?)
 }
 
-/// The created reply's dispatch stopped for good with no desktop effect:
-/// blocked before any attempt or after a definitely failed first attempt, or
-/// done with a result that proves its indeterminate attempt never submitted
-/// (receipt::NOT_SUBMITTED). Only owner review can return a zero-attempt
-/// blocked dispatch to the queue, and it is then still sent only while the
-/// creating generation's recorded turn is live; a done dispatch never returns.
-/// Every caller writes in the same transaction what ends that turn or lease
-/// for good.
+/// Can the creating turn end without a send? A blocked, unattempted dispatch
+/// can return to the queue after owner review, but can only send while that
+/// turn is live. The caller ends the turn or lease in this same transaction.
 fn creation_stopped(db: &Connection, id: i64) -> Result<bool> {
-    let proven = receipt::NOT_SUBMITTED.map(|r| format!("'{r}'")).join(",");
-    Ok(db.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM publisher_reply_creation p JOIN dispatch d ON d.id=p.dispatch_id
-              WHERE p.delivery_id=?1 AND (d.status='blocked'
-                OR (d.status='done' AND d.result IN ({proven}))))"
-        ),
-        [id],
-        |r| r.get(0),
-    )?)
+    let row: Option<(String, Option<String>)> = db
+        .query_row(
+            "SELECT d.status,d.result FROM publisher_reply_creation p
+             JOIN dispatch d ON d.id=p.dispatch_id WHERE p.delivery_id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((state, result)) = row else {
+        return Ok(false);
+    };
+    match (state.as_str(), result.as_deref()) {
+        ("blocked", _) => Ok(true),
+        ("done", Some("cancelled_by_user")) => {
+            // Cancellation closes scheduling even for an indeterminate send.
+            // Only release the turn if the original outbox independently proves
+            // zero attempts or a definitely failed first attempt. A receipt
+            // lookup still refuses the cancelled dispatch.
+            let scope = stored_scope(db, id)?;
+            let root = Path::new(db.path().ok_or_else(deny)?)
+                .parent()
+                .ok_or_else(deny)?;
+            scope.paths(root)?;
+            let b = scope.held(&binding(db, &scope.conversation_id)?);
+            super::verify_binding(&b)?;
+            let out = receipt::reader(&b.state, "outgoing.sqlite3")?;
+            out.execute_batch("BEGIN")?;
+            let proof = scope.proof(db, &b, &out, true)?;
+            Ok(matches!(
+                (proof["status"].as_str(), proof["attempt_number"].as_i64()),
+                (Some("managed_queued"), Some(0)) | (Some("failed"), Some(1))
+            ))
+        }
+        ("done", Some(result)) => Ok(receipt::NOT_SUBMITTED.contains(&result)),
+        _ => Ok(false),
+    }
 }
 
 /// A new lease of either kind starts only when no created reply could still
@@ -694,7 +715,7 @@ impl Scope {
         db: &Connection,
         b: &Binding,
         out: &Connection,
-        dispatching: bool,
+        outbox_only: bool,
     ) -> Result<Value> {
         let digest:String=db.query_row(
             "SELECT c.text_sha256 FROM publisher_reply_creation c JOIN dispatch d ON d.id=c.dispatch_id
@@ -718,7 +739,7 @@ impl Scope {
         };
         let (mut status, attempt) = query.result(out, b, Some(&self.publisher))?;
         check(attempt <= 1)?;
-        if !dispatching {
+        if !outbox_only {
             status = query.check_dispatch(db, b, &status)?;
         }
         Ok(self.view(&digest, &status, attempt))

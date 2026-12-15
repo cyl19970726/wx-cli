@@ -62,6 +62,8 @@ python3 examples/application-notifier.py \
 
 `send_text()` 在新发送前检查固定的 owner、epoch、控制状态及回复授权，并将应用 ID 冻结为 Rust outbox 的 `publisher_id`。该字段与业务 owner 分开，重启或交还不会改变；已有 ID 也不能更换 publisher。`status()` 只读原会话中属于本应用 publisher 的请求，即使本应用后来续授权到新 owner/epoch，仍可查询自己的旧结果；旧记录的 `NULL` publisher 不会被冒认为本应用。查询不会重新发送。超时或返回不明时，保留原 key，检查原请求状态，不能改 key 重投。`pending` 是排队状态，`ui_observed` 是本地界面证据，均不等于收件人确认。
 
+用户撤销旧发送后，`status()` 保留原 outbox 的 `status`，并返回 `cancelled: true`、`dispatch_status: "done"` 和 `dispatch_result: "cancelled_by_user"`。例如原结果 `indeterminate` 仍表示投递情况未知，取消只关闭今后的执行资格。应用应停止该意图的提交、轮询推进与批次续发，不能换 key 绕过取消。取消元数据按本会话和原 request ID 单独查询，不读取其他会话的调度列表；操作入口见[用户撤销未完成的发送](MANAGED_CONVERSATIONS.md#用户撤销未完成的发送)。
+
 `ApplicationClient` 是**可信本机配置适配器**，配置限定会话范围并固定 owner/epoch。独立应用凭据和远端能力由下述 gateway 负责；本地适配器本身不隔离同一系统用户拥有任意 shell 权限的程序。图片发送后置。
 
 ## 鉴权远端接入
@@ -193,6 +195,8 @@ wx-agent dispatch --config /ABS/private/conversations.json run --seconds 3600
 
 4. 创建后或进程重启时只用原参数查 `reply_result`。处于 `managed_queued/0` 或 `attempt_recorded/1` 时等待原记录变化。只有 `ui_observed/1` 或 `recipient_confirmed/1` 能关联。前者仅证明本机观察到出站。`failed/1` 表示派发已停止且这条回复确定没有发出：第一次尝试明确失败、宿主已阻塞该派发；或结果不明的尝试经维护者 `dispatch abandon-unsent` 复核为未提交（`abandoned_pre_submit`），或被文字发送按钮守卫拒绝（`text_button_guard_rejected`），派发已结束。（`image_prepare_rejected` 同样证明未提交，但只出现在图片发送上。）这些都永不重试：用 `finish_turn(status="failed")` 释放 Session，再用 `complete` 登记 `skip`、`defer` 或 `draft`，不要再创建。派发在任何尝试之前被宿主阻塞时，`reply_result` 仍为 `result_unknown`，交宿主复核；复核后同样可以 `failed` 结束并登记非回复决定，此后该回复不会再发送。结果不明、活跃写入、权限变化或任一身份和摘要不符都要暂停复核。网络超时和 `result_unknown` 不允许换键；只有 `reply_result` 明确返回 `not_found` 后，才可按上表用原参数再创建。
 5. 先确认 `inbox_show` 已为 `replied`，关联完整原键，再从 `transport_status` 核对同一条 `recorded` turn 和原 `transport_token`，调用 `finish_turn(status="completed")`。完成关联时领取令牌清空，transport 令牌仍供收尾使用。若关联响应丢失，先读原决定，禁止再次盲写。若已是 `replied/completed`，核对已无活跃 transport 即可。创建后只有派发已经停止（第一次尝试明确失败、尚未尝试即被阻塞，或已证明未提交）时才能以 `failed` 或 `interrupted` 结束，结束即让该回复永不发送；派发仍在排队、执行或结果未知时会被拒绝。与旧路径一致，owner 代次变化后原应用仍可找到并结束自己的这一 turn；未关联的领取随后回到当前 owner 和代次，可按第 1 步重新领取。若回复已观察到出站，之后才发生接管与交还或 `configure`，原领取仍按 delivery 自己的 owner 和代次查 `reply_result`、关联并以 `completed` 结束：这只记账，不新增发送。网关此时与收尾一样只要求应用授权的代次不高于当前代次、领取代仍是原应用和原 Session，不要求当前绑定的 Session；宿主按创建所属的那一代核对原派发和发件记录。新建仍需当前绑定。
+
+用户撤销已创建的回复后，`reply_result` 仍返回 `result_unknown`。宿主核对原请求、正文摘要和发件记录，确认尚未尝试或首次尝试明确失败后，原应用才能以 `failed` 或 `interrupted` 结束该 turn，随后可登记非回复决定。取消不会恢复原派发，也不允许再次创建回复。若原尝试的投递结果仍不确定，取消只能阻止后续执行，不能据此结束该 turn 或跳过这条消息。
 
 ### 存储约束和验证
 

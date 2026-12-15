@@ -47,6 +47,10 @@ jobs:
           scripts.test_coordinator_handoff
           scripts.test_business_reply_integration
           scripts.test_system_inbox
+          scripts.test_clipboard_archive
+          scripts.test_clipboard_recovery
+          scripts.test_clipboard_chain_recovery
+          scripts.test_dispatch_cancel
           scripts.test_mcp_integration
       - name: Sender contract against compiled CLI events
         env:

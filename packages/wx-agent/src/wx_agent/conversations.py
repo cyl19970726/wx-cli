@@ -16,6 +16,7 @@ import uuid
 from . import local
 from . import dispatch
 from . import macos_sender_driver as sender
+from . import sender_calibration
 
 
 REGISTRY_NAME = "conversations.json"
@@ -267,6 +268,11 @@ def prepare_driver(settings, entry):
     template.update(binding=binding, channel_state_dir=str(state), wx_cli=settings["wx_cli"],
                     target_name=entry["name"], conversation_kind=entry["kind"])
     template.pop("target_group", None)
+    try:
+        template = sender_calibration.load_sender_calibration(
+            state, template, entry.get("conversation_id"), binding)
+    except sender_calibration.CalibrationError as exc:
+        require(False, "sender_calibration", str(exc))
     config_path, driver_path = _driver_paths(entry)
     local.atomic_json(config_path, template)
     command = shlex.quote(settings["sender_executable"])
