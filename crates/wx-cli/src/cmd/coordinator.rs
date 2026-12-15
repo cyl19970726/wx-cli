@@ -57,7 +57,7 @@ type TurnReserveRow = (
 type TurnRecordRow = (
     String,
     i64,
-    String,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -961,6 +961,20 @@ fn configure(
     if b.control != "active" {
         return Err(invalid("conversation is taken over"));
     }
+    // A publisher's reserved or recorded turn keeps its delivery's owner. Its
+    // publisher could no longer read, link or finish it under another owner,
+    // so the owner changes only after that turn is finished.
+    if owner != b.owner {
+        if let Some(turn) = observed::open_turn(&tx, id)? {
+            return Err(invalid(format!(
+                "owner change refused: delivery {} has a {} turn of publisher {}; finish it first with \
+                 `inbox finish-turn --delivery-id {} --token TRANSPORT_TOKEN --status interrupted|failed|completed \
+                 --reply-publisher {} --reply-thread {}` (link a reply seen sent with `inbox link-created-reply` \
+                 before completing), or let the publisher finish it",
+                turn.delivery, turn.state, turn.publisher, turn.delivery, turn.publisher, turn.thread
+            )));
+        }
+    }
     let next = expected + 1;
     tx.execute(
         "UPDATE binding SET owner=?2,input_mode=?3,reply_policy=?4,epoch=?5,session_ref=NULL WHERE conversation_id=?1",
@@ -1511,6 +1525,7 @@ where
             "only a current-owner, unattempted managed intent can return to queue",
         ));
     }
+    observed::check_restore(&tx, &b, &conversation, &request)?;
     let marker = format!("restore-pending:{id}:{epoch}:{}", b.epoch);
     let pending: Option<i64> = tx
         .query_row(
@@ -4729,6 +4744,11 @@ fn inbox_complete_mode(
     }
     let mut db = open(root, true)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(scope) = creation {
+        if let Some(refused) = observed::link_refusal(&tx, scope, token)? {
+            return Ok(refused);
+        }
+    }
     let row:Option<DeliveryCompletionRow>=tx.query_row("SELECT conversation_id,owner,epoch,token,lease_until,turn_state FROM delivery WHERE id=?1 AND status='claimed'",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
     let Some((conversation, owner, epoch, saved, until, turn_state)) = row else {
         return Err(invalid("delivery is not claimed"));
@@ -4949,7 +4969,7 @@ fn turn_record(
     let Some((_conversation, _epoch, saved, state, old_thread, old_turn)) = row else {
         return Err(invalid("delivery not claimed"));
     };
-    if saved != token {
+    if saved.as_deref() != Some(token) {
         return Err(invalid("turn reservation fence changed"));
     }
     if state.as_deref() == Some("recorded") {
@@ -4977,7 +4997,7 @@ fn turn_finish(
     let mut db = open(root, true)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     observed::check_transport(&tx, id, token, reply)?;
-    let row: Option<(String, i64, String, Option<String>)> = tx
+    let row: Option<(String, i64, Option<String>, Option<String>)> = tx
         .query_row(
             "SELECT conversation_id,epoch,transport_token,turn_state FROM delivery WHERE id=?1",
             [id],
@@ -4987,7 +5007,7 @@ fn turn_finish(
     let Some((conversation, epoch, saved, state)) = row else {
         return Err(invalid("delivery not claimed"));
     };
-    if saved != token {
+    if saved.as_deref() != Some(token) {
         return Err(invalid("turn reservation fence changed"));
     }
     observed::finish_proof(&tx, id, token, end)?;

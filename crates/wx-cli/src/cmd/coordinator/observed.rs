@@ -249,6 +249,68 @@ fn settled(db: &Connection, id: i64) -> Result<bool> {
     Ok(!has_creation(db, id)? || creation_stopped(db, id)?)
 }
 
+pub(super) struct OpenTurn {
+    pub(super) delivery: i64,
+    pub(super) state: String,
+    pub(super) publisher: String,
+    pub(super) thread: String,
+}
+
+/// The earliest reserved or recorded turn in this conversation that a
+/// publisher's claim generation holds. Configure refuses an owner change
+/// while one exists: the turn keeps its delivery's owner, and its publisher
+/// could no longer read, link or finish it under another owner.
+pub(super) fn open_turn(db: &Connection, cid: &str) -> Result<Option<OpenTurn>> {
+    if !current(db)? {
+        return Ok(None);
+    }
+    let open = db
+        .prepare(
+            "SELECT id,turn_state FROM delivery WHERE conversation_id=?1
+              AND turn_state IN ('reserved','recorded') ORDER BY id",
+        )?
+        .query_map([cid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (delivery, state) in open {
+        if let Some(claim) = turn_claim(db, delivery)? {
+            let (publisher, thread) = db.query_row(
+                "SELECT publisher,thread_id FROM publisher_reply_claim WHERE id=?1",
+                [claim],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            return Ok(Some(OpenTurn {
+                delivery,
+                state,
+                publisher,
+                thread,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Owner review returns a created reply's unattempted dispatch to the queue
+/// only while that reply could still be sent: its creating generation's
+/// recorded turn is live under the current binding. Otherwise the restored
+/// dispatch would only be blocked again at the next claim.
+pub(super) fn check_restore(db: &Connection, b: &Binding, cid: &str, request: &str) -> Result<()> {
+    let Some(id) = pinned_delivery(db, cid, request)? else {
+        return Ok(());
+    };
+    require_current(db)?;
+    let scope = stored_scope(db, id)?;
+    let claim = creation_claim(db, id)?.ok_or_else(deny)?;
+    check(scope.conversation_id == cid && scope.request_id == request)?;
+    match scope.verify(db, b, claim, None, true) {
+        Ok(_) => Ok(()),
+        Err(e) if e.is::<receipt::JournalBusy>() => Err(e),
+        Err(_) => Err(invalid(
+            "created reply can no longer be sent: its creating turn ended or the binding changed; \
+             set the delivery aside instead",
+        )),
+    }
+}
+
 /// A legacy caller may take a new lease once a publisher's generation ended,
 /// but never re-read a publisher's live lease.
 pub(super) fn legacy_claim(db: &Connection, id: i64, issued: bool, token: &str) -> Result<()> {
@@ -885,6 +947,36 @@ pub(super) fn create(root: &Path) -> Result<Value> {
     )?;
     tx.commit()?;
     Ok(s.view(&digest, "managed_queued", 0))
+}
+
+/// Definite link refusals, read in the link's own write transaction before
+/// any write: nothing was created for this delivery (`not_found`, or
+/// `creation_conflict` when its key was used outside a creation), a different
+/// creation exists, or the creation belongs to another claim generation of
+/// this delivery than the lease. None of them can become linkable. A token
+/// that is no lease of this delivery is left to the ordinary checks.
+pub(super) fn link_refusal(db: &Connection, s: &Scope, token: &str) -> Result<Option<Value>> {
+    require_current(db)?;
+    let code = match prior_creation(db, s, None)? {
+        Prior::Same => match lease_claim(db, s.delivery_id, token)? {
+            None => return Ok(None),
+            Some(lease) if creation_claim(db, s.delivery_id)? == Some(lease) => return Ok(None),
+            Some(_) => CREATION_CONFLICT,
+        },
+        Prior::Conflict => CREATION_CONFLICT,
+        Prior::Absent => {
+            let b = binding(db, &s.conversation_id)?;
+            check(b.state.as_os_str() == s.channel_state_dir.as_os_str())?;
+            let out = receipt::reader(&b.state, "outgoing.sqlite3")?;
+            out.execute_batch("BEGIN")?;
+            if key_used(db, &out, "", s)? {
+                CREATION_CONFLICT
+            } else {
+                NOT_FOUND
+            }
+        }
+    };
+    Ok(Some(refusal(code)))
 }
 
 pub(super) fn link(root: &Path) -> Result<Value> {
