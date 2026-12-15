@@ -46,13 +46,7 @@ impl QueueOrigin {
     fn validate(&self, state: &Path) -> Result<(), Box<dyn Error>> {
         validate_queue_owner(state, self.owner.as_deref(), self.expected_epoch)?;
         if let Some(publisher) = &self.publisher {
-            let mut bytes = publisher.bytes();
-            if publisher.len() > 40
-                || !bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
-                || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            {
-                return Err(invalid("publisher must be a bounded application ID").into());
-            }
+            check_publisher(publisher)?;
         }
         if let Some(batch) = &self.batch_id {
             check_request_id(batch)?;
@@ -222,6 +216,10 @@ pub fn run(state_dir: &Path, action: OutgoingAction) -> Result<(), Box<dyn Error
             io::stdin()
                 .take((MAX_TEXT_BYTES + 1) as u64)
                 .read_to_string(&mut text)?;
+            // Stdin may have waited through a takeover. Serialize the final owner
+            // check, insertion and attribution against coordinator handoffs.
+            let _guard = super::coordinator::handoff::queue_guard(state_dir)?;
+            origin.validate(state_dir)?;
             let status = queue_intent_published(
                 &mut conn,
                 &binding,
@@ -242,6 +240,7 @@ pub fn run(state_dir: &Path, action: OutgoingAction) -> Result<(), Box<dyn Error
         } => {
             check_binding(&binding, &channel_id, &session_id)?;
             check_request_id(&request_id)?;
+            let _guard = super::coordinator::handoff::queue_guard(state_dir)?;
             origin.validate(state_dir)?;
             let status = queue_image_checked_published(
                 &mut conn,
@@ -379,7 +378,18 @@ fn check_binding(
     Ok(())
 }
 
-fn check_request_id(request_id: &str) -> Result<(), Box<dyn Error>> {
+pub(super) fn check_publisher(publisher: &str) -> Result<(), Box<dyn Error>> {
+    let mut bytes = publisher.bytes();
+    if publisher.len() > 40
+        || !bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(invalid("publisher must be a bounded application ID").into());
+    }
+    Ok(())
+}
+
+pub(super) fn check_request_id(request_id: &str) -> Result<(), Box<dyn Error>> {
     let bytes = request_id.as_bytes();
     if bytes.is_empty()
         || bytes.len() > 128

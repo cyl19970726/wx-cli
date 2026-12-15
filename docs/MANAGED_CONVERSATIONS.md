@@ -45,9 +45,11 @@ wx-agent inbox --config /ABS/private/conversations.json complete \
   --reason '文案待审' --condition '等待负责人审阅' < /ABS/private/draft.txt
 ```
 
-defer/draft 保存为持续待办。处理游标前进不删除它们；`inbox status --id` 可继续发现。defer 的期限到达或显式设置的 `--condition new_information` 遇到新入站时重新进入待办；其他条件满足后用 `inbox resume --delivery-id … --owner … --expected-epoch …` 明确续办。待审草稿到期不会自动发送；`inbox cancel --delivery-id … --owner … --expected-epoch … --reason …` 显式取消。待办重开或取消保留决定、原草稿与来源历史。
+defer/draft 保存为持续待办。处理游标前进不删除它们；`inbox status --id` 可继续发现。defer 的期限到达或显式设置的 `--condition new_information` 遇到新入站时重新进入待办；其他条件满足后用 `inbox resume --delivery-id … --owner … --expected-epoch …` 明确续办。待审草稿到期不会自动发送。回复策略为 `authorized` 的会话中，操作者可在[控制面板](CONTROL_PANEL.md)查看并批准草稿：先把草稿原文作为托管回复入队，再用 `inbox approve-draft --delivery-id … --owner … --expected-epoch … --request-id … --approver …` 关联决定；该命令只核对并记账，不发送。`inbox cancel --delivery-id … --owner … --expected-epoch … --reason …` 显式取消。待办重开或取消保留决定、原草稿与来源历史。
 
 `inbox events --delivery-id … --owner …` 对已冻结范围分页，只读本地日志，不再次采集微信源，也不确认处理。受管 Session 可只拥有自己的 channel/协调器写入范围，直接用此入口读取通知中的源事件。
+
+Rust 的 `wx-cli coordinator --state-dir … inbox status --conversation-id …` 不带分页参数时仍列出全部 delivery。历史较长时改用有界形式：`--after-delivery-id N`（不含 N，默认 0）、`--limit 1..200`（默认 50），可再加 `--active-turns` 只列 reserved/recorded 的 turn。任一参数都会选择分页形式，按 ID 升序返回一页，并附 `has_more` 和 `next_after_delivery_id`。单页另有约 256 KiB 的序列化上限，行数可能少于 limit。网关的 `inbox_status` 与 `transport_status` 使用同一形式，见[应用接入](APPLICATION_CLIENT.md#收件列表分页与领取结果)。升级时先换 Rust CLI，再换网关。
 
 ## 文字和图片共享队列
 
@@ -66,7 +68,7 @@ wx-agent dispatch --config /ABS/private/conversations.json run --once
 
 同一 macOS 桌面的配置共用原 `ui_dir`，即唯一协调器根目录。`executor.lock` 排除多个执行循环；Rust 在原 `sender.lock` 内核验领取、旧 helper、窗口和权限，然后才持久记录 attempt。锁传递给 driver，避免重复自锁；父进程退出后 driver 仍持有相同锁。原 helper 未解决标记继续阻止下一次 GUI 操作。正文、图片、目标与 attempt 均在原 Rust outbox；协调器只保存引用与调度信息。
 
-多个会话可以同时提交意图；执行器逐项领取，用该项 channel 的 driver 切到对应目标，核对精确标题、群/私聊类型及草稿后提交，完成本地出站核验再释放桌面。执行期间第二个执行器返回 busy，其他会话仍可读取。队列不依赖默认 selected_id，也不在上一个发送的剪贴板、准备或提交阶段切换会话。
+多个会话可以同时提交意图；执行器逐项领取，用该项 channel 的 driver 切到对应目标，核对精确标题、群/私聊类型及草稿后提交，完成本地出站核验再释放桌面。执行期间第二个执行器返回 busy，其他会话仍可读取。按原 delivery 创建的回复在领取派发时只读复核 channel 与 outbox；任一库正有写入（存在回滚日志）时该派发保持排队，不会被标为 `outbox_state_changed`；`dispatch claim` 跳过它，领取下一项合格派发，同一会话之后的派发仍排在它后面。没有其他合格派发时返回 `busy`，稍后重试。队列不依赖默认 selected_id，也不在上一个发送的剪贴板、准备或提交阶段切换会话。
 
 切换会话时，输入框提示可能改变空框的外观。私有 sender 配置可在 `empty_composer_reference` 之外提供至多两个 `empty_composer_alternates`，格式同为 `{path, sha256}`。每一张都必须是已人工确认无草稿的完整输入区截图，位于私有 UI 目录，尺寸、权限和摘要独立校验。接受其中一张完整像素匹配；不屏蔽提示区域或容忍其他文字/图片。每个 attempt 的原生准备与提交必须使用同一套参考图；已冻结的旧参考文件及集合不能改写，恢复时按对应入口的合同核对历史和当前校准。
 
@@ -179,6 +181,21 @@ Rust 在执行器和 sender 双锁内核对绑定、原意图与 attempt。成�
 
 原 outbox 的状态和 attempt 证据保持不变，因此 `indeterminate` 仍表示实际投递结果未知，不能因为取消就声称消息没发出。取消操作不调用原生助手，也不解除桌面暂停；它不撤回微信中可能已经存在的消息。批量处理时先冻结授权目标的清单，保留已有成功记录，并在结束后核对所有清单项均有取消终态、无遗漏的未调度意图。其他应用尚未提交的同批发送计划也须由其负责会话撤销，避免稍后另建意图。
 
+### 本机原经办核对一笔文字请求
+
+仅限受信任的本机维护者，适用于原经办直接提交、未指定发布应用的托管文字请求。先从受保护的原登记及操作记录取得会话、通道、原经办、原代次与完整请求号。不能用群名猜测目标，不能拿现任经办补填缺失的原始归属。以下参数为占位符。
+
+```sh
+wx-cli coordinator --state-dir /ABS/private/ui owner-receipt \
+  --conversation-id CONVERSATION --channel-state-dir /ABS/private/channel \
+  --owner ORIGINAL_OWNER --expected-epoch 1 \
+  --channel-id CHANNEL --session-id SESSION --request-id ORIGINAL_REQUEST
+```
+
+命令仅核对一个仍属于当前经办和代次的请求，返回 `status`、`attempt_number`。参数用于匹配原记录，本地操作系统和私有目录权限限定谁能访问。该命令不提供远程授权，不接受应用发布的记录，也不通过应用网关暴露。原申请有发布应用时请用[应用回查](APPLICATION_CLIENT.md#只核对当前会话的一笔文字请求)。
+
+发件意图可能早于派发登记。若尚无派发记录，只有完整且未尝试的原意图能返回 `managed_queued`，这无法保证将来会执行。第一次尝试明确失败、派发因此阻塞待复核时返回 `failed`、第 1 次。结果不明的尝试经 `abandon-unsent` 复核为未提交，或被文字发送按钮守卫拒绝，派发已结束为 `abandoned_pre_submit` 或 `text_button_guard_rejected` 时，同样返回 `failed` 和原尝试次数；此后若出现相反的出站观察，查询拒绝给出结论。撤销、其他阻塞、执行器仍持有派发或两边记录冲突时，查询拒绝给出结论。没有读到、缺少原身份、换班、未知或报错时保留原记录，交维护者核对。在途、失败和未知均不能直接重发。看到 `ui_observed` 只能说明本机已观察到出站。此查询不修复记录、发起桌面操作、推进游标或签收。
+
 ### 已提交文字的后续源记录对账
 
 如果原生已经确认单次提交，但严格出站核验超时，先同步原 channel，再检查原消息的完整内容和源 ID；不得重新发送。解析修复可能追加同一源消息的 `message_updated`。确认本账号出站、完整正文和原尝试时间窗后，可显式对账原意图：
@@ -220,6 +237,39 @@ wx-agent conversations --config /ABS/private/conversations.json handback --id CO
 
 接管使旧 epoch 失效，只停止该会话新的领取与发送，不暂停其他聊天。已开始的桌面临界区不能承诺撤回；交还恢复原输入方式与回复策略。普通注册表默认选择项改变不会影响带明确 ID 的操作。
 
+## 单群 owner 交接
+
+仅限受信任的本机维护者，把一个已静止的群从原 owner 交给一个新的专用 Session 和线程。它不读微信源，不推进游标，不回复，不修复队列，也不影响其他群。授权写在私有授权文件中：规范绝对路径，权限 `0600`，所在目录 `0700`，不超过 16 KiB，未知字段拒绝。以下均为占位值：
+
+```json
+{
+  "version": 1, "conversation_id": "CONVERSATION", "channel_id": "CHANNEL", "session_id": "SESSION",
+  "source_owner": "OLD_OWNER", "source_epoch": 1, "source_session_ref": "OLD_SESSION_REF",
+  "source_bound": false, "source_scope": "shared",
+  "target_owner": "NEW_OWNER", "target_session_ref": "NEW_SESSION_REF", "target_thread_id": "NEW_THREAD"
+}
+```
+
+`source_scope` 为 `shared` 时原 Session 须有该群当前 owner 和代次的唯一共享授权；为 `dedicated` 时原 Session 须为该群专用，且 `source_bound` 必须为 `true`。`source_bound` 说明绑定当前是否已固定在原 Session。目标 Session 和线程不能出现在其他群、其他 delivery 或共享授权中。
+
+```sh
+wx-cli coordinator --state-dir /ABS/private/ui handoff --conversation-id CONVERSATION \
+  --authorization-file /ABS/private/handoff/grant.json \
+  --expected-owner OLD_OWNER --expected-epoch 1 --expected-cursor CURSOR --check
+wx-cli coordinator --state-dir /ABS/private/ui takeover --conversation-id CONVERSATION --expected-epoch 1
+wx-cli coordinator --state-dir /ABS/private/ui handoff --conversation-id CONVERSATION \
+  --authorization-file /ABS/private/handoff/grant.json \
+  --expected-owner OLD_OWNER --expected-epoch 2 --expected-cursor CURSOR
+```
+
+1. `--check` 只读预检，在接管前运行。群必须静止：没有未完成的 delivery、turn、派发或桌面占用；最新源游标、生成水位和处理游标都等于 `--expected-cursor`；outbox 没有未结尝试，每条意图都有一致的 `ui_observed` 或 `recipient_confirmed` 记录，已登记的每个回复都能找到原回执。
+2. 维护者显式 `takeover`，代次加一。交接必须紧接在这次接管之后。
+3. 不带模式参数的 `handoff` 把 owner 换成 `target_owner`，代次为原代次加二，绑定固定到 `target_session_ref` 并恢复 `active`。目标 Session 与 `target_thread_id` 被永久登记：此后 `status` 返回该 `thread_id`，领取只接受该 Session，共享授权不能再加入这个 Session。控制事件记录授权文件的摘要。
+
+交接后同步更新应用配置的 owner 和 `expected_epoch`，以及网关策略中该群的 `session_ref`、`thread_id`（与授权文件一致）和 `require_bound_session: true`。不一致时 `binding` 和 `inbox_claim` 返回 `binding_changed`。
+
+接管后、交接前若有新入站，交接拒绝；用 `--abort` 取消，原 owner 在新代次（原代次加二）恢复，未领取的 delivery 随之换代，不交给新 owner。回退用 `--rollback`：先在新 owner 正常运行时 `--check --rollback`，再接管，然后以新 owner 和当前代次执行 `--rollback`。它只恢复授权文件记录的原 owner、原 Session 和共享授权，代次再加二。冻结中的回退可用 `--rollback --abort` 取消。所有模式都不迁移未完成的工作；任一检查失败时不写入。
+
 ## 推送给受管 Session
 
 本节适配器支持由其明确创建、持有的 Codex app-server Session。正在被桌面 App 持有的业务 Session 不会被复制、强行 resume 或换成临时替身。向已有宿主和跨主机接入使用独立的[Session 插件](SESSION_PLUGIN.md)及受限网关；其 Hook 与 queue snapshot 两种模式有各自的宿主能力和验收条件，不把本节受管 Session 的验收替代为桌面 App 验收。
@@ -239,6 +289,26 @@ wx-agent conversations --config /ABS/private/conversations.json configure \
 wx-agent inbox --config /ABS/private/conversations.json run \
   --session-config /ABS/private/sessions.json --codex /ABS/bin/codex --seconds 86400
 ```
+
+### 用 MCP 工具代替 shell（推荐）
+
+`--tools mcp` 新建的受管 Session 不需要 shell 写权限，回合在只读沙箱中运行。每次续接 thread 时，适配器通过 thread 配置注册一个只属于该 owner 的 `wechat` MCP 服务（`wx-agent mcp --config … --owner …`），并给出处理规则：
+
+```sh
+wx-agent inbox --config /ABS/private/conversations.json provision \
+  --session-config /ABS/private/sessions.json --owner project-session-a \
+  --cwd /ABS/project --codex /ABS/bin/codex --tools mcp --model MODEL --effort medium
+```
+
+| 工具 | 作用 |
+| --- | --- |
+| `wechat_pending` | 列出该 owner 当前领取的 delivery 与会话回复策略 |
+| `wechat_read` | 分页读取 delivery 冻结范围内的消息，标出可回复的入站文字 |
+| `wechat_memory` | 读取该会话有来源的需求笔记 |
+| `wechat_decide` | 记录 skip / defer / draft，不发送 |
+| `wechat_reply` | 仅在回复策略为 `authorized` 时，把回复冻结为托管意图并入队，再记录 reply 决定 |
+
+inbox 领取令牌只保存在 MCP 进程内，不进入模型上下文；工具只操作 owner 匹配的 delivery。该服务的工具在 thread 配置中设为预先批准（`default_tools_approval_mode = "approve"`），因为 `approvalPolicy=never` 下交互式批准无法应答；权限由服务自身的 owner、回复策略和托管队列校验保证。`--model`/`--effort` 固定该 Session 的模型，避免随操作员全局默认值变化。回合结束但没有记录决定时，推送健康信息的 `attention` 与[控制面板](CONTROL_PANEL.md)都会提示，需由操作员检查后 `inbox resume`，不会自动另起回合。
 
 写入范围必须来自项目授权，包含协调器和该 owner 的 channel；不授予原始微信数据库写权限。不配置时保留原只读策略，不能假定 model 能完成业务回执。显式 roots 使用 Codex 的 workspaceWrite 和禁止网络/权限升级策略；其配置形状见 [官方 app-server 文档](https://learn.chatgpt.com/docs/app-server)。已首次登记的 Session 引用保存在 Rust；仅改 sessions.json 不能静默换 thread，替换需显式 configure 更新 epoch。
 

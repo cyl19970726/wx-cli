@@ -261,7 +261,7 @@ class SenderCalibrationTests(unittest.TestCase):
         entry = {"state_dir": str(self.state), "conversation_id": self.cid,
                  "name": "Synthetic", "kind": "group"}
         with mock.patch.object(conv, "channel_status", return_value={"binding": self.binding}), \
-                mock.patch.object(conv.ctl, "atomic_json", wraps=conv.ctl.atomic_json) as write:
+                mock.patch.object(conv.local, "atomic_json", wraps=conv.local.atomic_json) as write:
             with self.assertRaisesRegex(conv.ConversationError, "calibration conversation"):
                 conv.prepare_driver(settings, entry)
         write.assert_not_called()
