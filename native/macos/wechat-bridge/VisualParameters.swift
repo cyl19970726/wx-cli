@@ -305,23 +305,30 @@ enum VisualParameters {
             popup.maxY <= main.maxY + 16
     }
 
+    private struct SearchHeading { let category: SearchCategory? }
+
+    // Exact labels only. A recognized heading without a category is closed.
+    private static func searchHeading(_ text: String) -> SearchHeading? {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let contacts = ["contacts", "联系人"]
+        let groups = ["group chats", "群聊", "群组"]
+        let common = ["most used", "常用", "最常使用"]
+        let rejected = ["web", "search the web", "internet search results", "网络搜索",
+                        "搜索网络", "网页", "moments", "朋友圈", "official accounts",
+                        "公众号", "chat history", "聊天记录", "more", "更多"]
+        if contacts.contains(value) { return SearchHeading(category: .contacts) }
+        if groups.contains(value) { return SearchHeading(category: .groupChats) }
+        if common.contains(value) { return SearchHeading(category: .mostUsed) }
+        if rejected.contains(value) { return SearchHeading(category: nil) }
+        return nil
+    }
+
     static func uniqueSearchResult(_ candidates: [SearchOCRCandidate], target: String,
                                    kind: TargetKind,
                                    popupSize: CGSize) -> SearchSelection? {
         let ordered = candidates.sorted { $0.bounds.midY < $1.bounds.midY }
         var sections: [(Int, SearchCategory?)] = ordered.enumerated().compactMap { index, candidate in
-            let value = candidate.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let contacts = ["contacts", "联系人"]
-            let groups = ["group chats", "群聊", "群组"]
-            let common = ["most used", "常用", "最常使用"]
-            let rejected = ["web", "search the web", "internet search results", "网络搜索",
-                            "搜索网络", "网页", "moments", "朋友圈", "official accounts",
-                            "公众号", "chat history", "聊天记录", "more", "更多"]
-            if contacts.contains(value) { return (index, .contacts) }
-            if groups.contains(value) { return (index, .groupChats) }
-            if common.contains(value) { return (index, .mostUsed) }
-            if rejected.contains(value) { return (index, nil) }
-            return nil
+            searchHeading(candidate.text).map { (index, $0.category) }
         }
         guard !sections.isEmpty else { return nil }
         let recognizedSections = sections
@@ -354,6 +361,61 @@ enum VisualParameters {
               let section = sections.last(where: { ordered[$0.0].bounds.midY < match.row.bounds.midY }),
               match.row.bounds.minY - ordered[section.0].bounds.maxY <= 80 else { return nil }
         return match
+    }
+
+    // The popup's first line, when it sits where a heading belongs directly
+    // above an exact target row but is not a recognized heading.
+    private static func unreadFirstHeading(_ candidates: [SearchOCRCandidate],
+                                           target: String) -> Int? {
+        guard let first = candidates.indices.min(by: {
+            candidates[$0].bounds.midY < candidates[$1].bounds.midY
+        }), searchHeading(candidates[first].text) == nil else { return nil }
+        let heading = candidates[first].bounds
+        guard heading.width > 0, heading.height > 0 else { return nil }
+        func nearestBelow(_ matches: (SearchOCRCandidate) -> Bool) -> CGFloat? {
+            candidates.indices.filter { $0 != first && matches(candidates[$0]) }
+                .map { candidates[$0].bounds.minY }.min()
+        }
+        guard let row = nearestBelow({ exactGroupTitle($0.text, target: target) &&
+                  $0.bounds.minX - heading.minX >= heading.height }),
+              row >= heading.maxY + 3, row - heading.maxY <= 80 else { return nil }
+        // Another line in the heading column starts a different section.
+        if let next = nearestBelow({ abs($0.bounds.minX - heading.minX) <=
+                min($0.bounds.height, heading.height) / 2 }), next < row { return nil }
+        return first
+    }
+
+    // Vision can misread a small heading while reading the result name exactly.
+    // Only when nothing resolves may the first heading be read once more. The
+    // second reading replaces that text alone and must pass every rule above,
+    // including the exact label list; similar text still authorizes nothing.
+    static func uniqueSearchResult(_ candidates: [SearchOCRCandidate], target: String,
+                                   kind: TargetKind, popupSize: CGSize,
+                                   rereadHeading: (SearchOCRCandidate) throws -> String?)
+        rethrows -> SearchSelection? {
+        if let selection = uniqueSearchResult(candidates, target: target, kind: kind,
+                                              popupSize: popupSize) { return selection }
+        guard let index = unreadFirstHeading(candidates, target: target),
+              let text = try rereadHeading(candidates[index]) else { return nil }
+        var corrected = candidates
+        corrected[index] = SearchOCRCandidate(text: text, bounds: candidates[index].bounds)
+        return uniqueSearchResult(corrected, target: target, kind: kind, popupSize: popupSize)
+    }
+
+    // One heading with a small margin, enlarged so its strokes survive OCR.
+    static func magnifiedHeading(_ image: CGImage, bounds: CGRect) -> CGImage? {
+        let scale = 4
+        let rect = bounds.insetBy(dx: -8, dy: -8).integral
+            .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        guard bounds.width > 0, bounds.height > 0, bounds.height <= 40,
+              !rect.isEmpty, let crop = image.cropping(to: rect),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: crop.width * scale, height: crop.height * scale,
+                  bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.interpolationQuality = .high
+        context.draw(crop, in: CGRect(x: 0, y: 0, width: crop.width * scale, height: crop.height * scale))
+        return context.makeImage()
     }
 
     static func canonicalNewlines(_ value: String) -> String {

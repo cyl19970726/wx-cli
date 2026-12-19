@@ -69,8 +69,18 @@ aligned with a section heading closes the preceding category; it cannot open
 an eligible category. Alignment uses half the smaller text height around the
 recognized heading's left edge. This prevents a misread history heading from
 assigning history rows to Contacts or Group Chats. Exact-label recognition,
-the 80px row distance limit and duplicate-result refusal remain required. It
-checks the popup ID, frame and row again immediately before clicking, then
+the 80px row distance limit and duplicate-result refusal remain required.
+
+Small heading text can be misread while the result name is read exactly. When
+nothing resolves, the popup's first line is unrecognized, and it sits in the
+heading column directly above an exact target row, the helper enlarges that one
+line from the same capture and reads it once more. The second reading replaces
+only that text and must equal a known label; similar text still authorizes
+nothing. Lower headings, recognized rejected headings and result names are never
+read again, and a result that already resolves skips this step. The pre-click
+confirmation repeats the whole observation on its own fresh capture.
+
+The helper checks the popup ID, frame and row again immediately before clicking, then
 requires the sole expected main window and kind-aware exact chat header afterward.
 Group headers must show the exact name followed by a numeric member count;
 private headers must show the exact name without that suffix. Names already
