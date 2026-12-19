@@ -941,6 +941,12 @@ private func popupCandidates(_ image: CGImage) throws -> [SearchOCRCandidate] {
     }
 }
 
+private func rereadSearchHeading(_ image: CGImage, heading: SearchOCRCandidate) throws -> String? {
+    guard let magnified = VisualParameters.magnifiedHeading(image, bounds: heading.bounds) else { return nil }
+    let lines = try popupCandidates(magnified)
+    return lines.count == 1 ? lines[0].text : nil
+}
+
 private struct SearchProbe {
     let windows: [SCWindow]
     let selection: (SCWindow, SearchSelection)?
@@ -983,9 +989,9 @@ private func searchPopupResult(_ input: FocusInputs, step: String,
         break
     }
     let candidates = try popupCandidates(image)
-    let selection = VisualParameters.uniqueSearchResult(candidates, target: input.targetGroup,
-        kind: input.targetKind,
-        popupSize: CGSize(width: image.width, height: image.height)).map { (popup, $0) }
+    let selection = try VisualParameters.uniqueSearchResult(candidates, target: input.targetGroup,
+        kind: input.targetKind, popupSize: CGSize(width: image.width, height: image.height),
+        rereadHeading: { try rereadSearchHeading(image, heading: $0) }).map { (popup, $0) }
     return SearchProbe(windows: [main, popup], selection: selection)
 }
 

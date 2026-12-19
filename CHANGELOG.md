@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Native search navigation no longer refuses an exact result when OCR misreads the first section heading. The helper enlarges that heading and reads it once more; the second reading must still be an exact known label.
 - A just-started Codex turn that `thread/read` briefly reports as `interrupted`/`failed` without a completion time is no longer treated as terminal, and provisioning tolerates the transient `list_turns is not supported yet` response.
 - A managed turn that ends without a recorded decision is reported in push health `attention` and the panel instead of staying silent.
 

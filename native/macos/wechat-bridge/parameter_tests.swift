@@ -7,6 +7,7 @@ import ImageIO
     static func main() {
         headerBandCalibrationChecks()
         visualTitleWhitespaceChecks()
+        searchHeadingRereadChecks()
         emptyComposerChecks()
         imageMediaChecks()
         sendButtonContextChecks()
@@ -643,6 +644,115 @@ import ImageIO
         refused(ImageMedia(path: path.path,
                            sha256: MediaSupport.digest(try! Data(contentsOf: path)),
                            mimeType: "image/png", sizeBytes: 8))
+    }
+
+    // Geometry and misread text follow a macOS 26.2 observation: the first
+    // heading was returned as "录常使用" while the result name was exact.
+    static func searchHeadingRereadChecks() {
+        let target = "Synthetic Test Group"
+        let size = CGSize(width: 368, height: 194)
+        func line(_ text: String, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat,
+                  _ height: CGFloat) -> SearchOCRCandidate {
+            SearchOCRCandidate(text: text, bounds: CGRect(x: x, y: y, width: width, height: height))
+        }
+        let misread = line("录常使用", 34, 18, 50, 16)
+        let row = line(target, 80, 66, 144, 12)
+        let webHeading = line("太搜索网络结果", 34, 114, 100, 16)
+        let webRow = line("Q " + target, 38, 148, 144, 12)
+        let observed = [webRow, row, misread, webHeading]
+        func select(_ candidates: [SearchOCRCandidate], kind: TargetKind = .group,
+                    reread: String?) -> (SearchSelection?, [SearchOCRCandidate]) {
+            var asked: [SearchOCRCandidate] = []
+            let selection = VisualParameters.uniqueSearchResult(candidates, target: target,
+                kind: kind, popupSize: size) { asked.append($0); return reread }
+            return (selection, asked)
+        }
+
+        // A misread heading alone still authorizes nothing.
+        precondition(VisualParameters.uniqueSearchResult(observed, target: target, kind: .group,
+            popupSize: size) == nil)
+        for kind in [TargetKind.group, .private] {
+            let (selection, asked) = select(observed, kind: kind, reread: "最常使用")
+            precondition(selection == SearchSelection(row: row, category: .mostUsed),
+                "An exact second reading of the first heading must resolve the row below it")
+            precondition(asked == [misread], "Only the first heading is read again, once")
+        }
+
+        // The second reading must itself be an exact eligible label.
+        for text in [nil, "", "录常使用", "量常使用", "朂常使用", "常使用", "最常使用的", "Mast used",
+                     "搜索网络结果", "太搜索网络结果", "Internet search results", "聊天记录", "公众号",
+                     "网络搜索", "朋友圈", "更多", target] as [String?] {
+            precondition(select(observed, reread: text).0 == nil,
+                "Second reading must not authorize \(text ?? "nil")")
+        }
+        // It also has to accept the requested kind.
+        precondition(select(observed, reread: "群聊").0 == SearchSelection(row: row, category: .groupChats))
+        precondition(select(observed, kind: .private, reread: "群聊").0 == nil)
+        precondition(select(observed, reread: "联系人").0 == nil)
+
+        // Any result that already resolves is returned without a second reading.
+        let exact = [line("最常使用", 34, 18, 50, 16), row, webHeading, webRow]
+        let (direct, unasked) = select(exact, reread: "聊天记录")
+        precondition(direct == SearchSelection(row: row, category: .mostUsed) && unasked.isEmpty)
+
+        // A recognized rejected heading is never reconsidered.
+        for text in ["聊天记录", "公众号", "网络搜索", "搜索网络", "朋友圈", "更多", "Internet search results"] {
+            let (selection, asked) = select([line(text, 34, 18, 50, 16), row], reread: "最常使用")
+            precondition(selection == nil && asked.isEmpty, "Rejected heading \(text) must stay closed")
+        }
+
+        // Only the first line of the popup may be read again. A misread heading
+        // further down, and everything below it, stays closed.
+        let history = line("聊夭记录", 34, 114, 50, 16)
+        let historyRow = line(target, 80, 160, 144, 12)
+        for first in ["最常使用", "联系人", "聊天记录"] {
+            let (selection, asked) = select([line(first, 34, 18, 50, 16),
+                line("Other Synthetic Group", 80, 66, 150, 12), history, historyRow], reread: "最常使用")
+            precondition(selection == nil && asked.isEmpty)
+        }
+        let (belowHistory, askedHistory) = select([misread,
+            line("Other Synthetic Group", 80, 66, 150, 12), history, historyRow], reread: "最常使用")
+        precondition(belowHistory == nil && askedHistory.isEmpty,
+            "The first heading must not reach a same-name row in a later section")
+        let (closed, askedClosed) = select([misread, line("聊夭记录", 34, 40, 50, 16), row], reread: "最常使用")
+        precondition(closed == nil && askedClosed.isEmpty)
+
+        // Uniqueness and exact names are unchanged.
+        precondition(select([misread, row, line(target, 80, 92, 144, 12), webHeading, webRow],
+                            reread: "最常使用").0 == nil)
+        let (crossCategory, askedCross) = select([misread, row, line("联系人", 34, 100, 40, 16),
+            line(target, 80, 140, 144, 12)], reread: "最常使用")
+        precondition(crossCategory == nil && askedCross.count == 1,
+            "The same name in two categories stays ambiguous after the second reading")
+        for name in ["Synthetic Test Grou", "Synthetic Test Group 2", "Synthetic Test Gr0up"] {
+            let (selection, asked) = select([misread, line(name, 80, 66, 144, 12)], reread: "最常使用")
+            precondition(selection == nil && asked.isEmpty)
+        }
+        // The first line must sit in the heading column, close above the row.
+        for first in [line("录常使用", 80, 18, 50, 16), line("录常使用", 34, 60, 50, 16)] {
+            let (selection, asked) = select([first, row], reread: "最常使用")
+            precondition(selection == nil && asked.isEmpty)
+        }
+        let (distant, askedDistant) = select([misread, line(target, 80, 150, 144, 12)], reread: "最常使用")
+        precondition(distant == nil && askedDistant.isEmpty)
+        precondition(select([row], reread: "最常使用").0 == nil)
+        precondition(select([], reread: "最常使用").0 == nil)
+
+        // The enlarged crop covers only the heading and never leaves the image.
+        let context = CGContext(data: nil, width: 368, height: 194, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 368, height: 194))
+        let popup = context.makeImage()!
+        let crop = VisualParameters.magnifiedHeading(popup, bounds: misread.bounds)!
+        precondition(crop.width == 66 * 4 && crop.height == 32 * 4)
+        let corner = VisualParameters.magnifiedHeading(popup, bounds: CGRect(x: 2, y: 2, width: 50, height: 16))!
+        precondition(corner.width == 60 * 4 && corner.height == 26 * 4)
+        for bounds in [CGRect.zero, CGRect(x: 400, y: 18, width: 50, height: 16),
+                       CGRect(x: 0, y: 0, width: 368, height: 194)] {
+            precondition(VisualParameters.magnifiedHeading(popup, bounds: bounds) == nil)
+        }
     }
 
     static func visualTitleWhitespaceChecks() {
